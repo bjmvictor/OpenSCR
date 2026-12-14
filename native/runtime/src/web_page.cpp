@@ -14,7 +14,6 @@ using Microsoft::WRL::Make;
 namespace
 {
 constexpr wchar_t HOST_CLASS[] = L"OpenSCRWebHost";
-constexpr ULONGLONG ACTIVE_CAPTURE_MS = 300;
 constexpr ULONGLONG IDLE_CAPTURE_MS = 3000;
 
 ComPtr<ICoreWebView2Environment> g_environment;
@@ -64,12 +63,16 @@ void RegisterHostClass(HINSTANCE instance)
 }
 }  // namespace
 
-WebPageSource::WebPageSource(std::wstring url, UINT width, UINT height, UINT refreshSeconds)
+WebPageSource::WebPageSource(std::wstring url, UINT width, UINT height, UINT refreshSeconds,
+                             WebPageOptions options)
     : m_url(std::move(url)),
-      m_width(std::clamp<UINT>(width, 320, 3840)),
-      m_height(std::clamp<UINT>(height, 240, 2160)),
-      m_refreshMs(static_cast<ULONGLONG>(refreshSeconds) * 1000ULL)
+      m_width(std::clamp<UINT>(width, 32, 3840)),
+      m_height(std::clamp<UINT>(height, 32, 2160)),
+      m_refreshMs(static_cast<ULONGLONG>(refreshSeconds) * 1000ULL),
+      m_options(std::move(options))
 {
+    m_options.zoomPercent = std::clamp<UINT>(m_options.zoomPercent, 25, 400);
+    m_options.activeCaptureMs = std::max<ULONGLONG>(m_options.activeCaptureMs, 100);
 }
 
 WebPageSource::~WebPageSource()
@@ -191,6 +194,23 @@ void WebPageSource::ConfigureWebView()
     RECT bounds{0, 0, static_cast<LONG>(m_width), static_cast<LONG>(m_height)};
     m_controller->put_Bounds(bounds);
     m_controller->put_IsVisible(TRUE);
+    if (m_options.zoomPercent != 100)
+    {
+        m_controller->put_ZoomFactor(static_cast<double>(m_options.zoomPercent) / 100.0);
+    }
+    if (m_options.transparent)
+    {
+        ComPtr<ICoreWebView2Controller2> controller2;
+        if (SUCCEEDED(m_controller.As(&controller2)))
+        {
+            COREWEBVIEW2_COLOR transparent{0, 255, 255, 255};  // A, R, G, B
+            controller2->put_DefaultBackgroundColor(transparent);
+        }
+    }
+    if (!m_options.script.empty())
+    {
+        m_webview->AddScriptToExecuteOnDocumentCreated(m_options.script.c_str(), nullptr);
+    }
 
     ComPtr<ICoreWebView2Settings> settings;
     if (SUCCEEDED(m_webview->get_Settings(settings.GetAddressOf())))
@@ -295,7 +315,7 @@ void WebPageSource::Tick()
         m_webview->Reload();
     }
 
-    const ULONGLONG interval = m_active ? ACTIVE_CAPTURE_MS : IDLE_CAPTURE_MS;
+    const ULONGLONG interval = m_active ? m_options.activeCaptureMs : IDLE_CAPTURE_MS;
     if (!m_capturing && now - m_lastCaptureAt >= interval)
     {
         m_lastCaptureAt = now;
@@ -317,7 +337,8 @@ void WebPageSource::Capture()
     }
     m_capturing = true;
     const HRESULT hr = m_webview->CapturePreview(
-        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+        m_options.transparent ? COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG
+                              : COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
         stream.Get(),
         Callback<ICoreWebView2CapturePreviewCompletedHandler>(
             [this, stream](HRESULT result) -> HRESULT

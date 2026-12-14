@@ -23,10 +23,21 @@ struct ICoreWebView2;
 struct ICoreWebView2Controller;
 struct ICoreWebView2Environment;
 
+struct WebPageOptions
+{
+    // Transparent page background; captures become PNG with alpha.
+    bool transparent = false;
+    // JavaScript injected into every document before its own scripts.
+    std::wstring script;
+    UINT zoomPercent = 100;
+    ULONGLONG activeCaptureMs = 300;
+};
+
 class WebPageSource
 {
 public:
-    WebPageSource(std::wstring url, UINT width, UINT height, UINT refreshSeconds);
+    WebPageSource(std::wstring url, UINT width, UINT height, UINT refreshSeconds,
+                  WebPageOptions options = {});
     ~WebPageSource();
 
     WebPageSource(const WebPageSource&) = delete;
@@ -41,7 +52,7 @@ public:
     // Call from a UI timer: issues captures and timed reloads.
     void Tick();
 
-    // Newest JPEG capture, if it changed since lastCaptureId.
+    // Newest capture (JPEG, or PNG when transparent), if it changed since lastCaptureId.
     bool TakeCapture(std::vector<BYTE>& jpeg, std::uint64_t& lastCaptureId);
 
     UINT Width() const { return m_width; }
@@ -62,6 +73,7 @@ private:
     UINT m_width = 0;
     UINT m_height = 0;
     ULONGLONG m_refreshMs = 0;
+    WebPageOptions m_options;
 
     HWND m_host = nullptr;
     HWND m_screenSaver = nullptr;

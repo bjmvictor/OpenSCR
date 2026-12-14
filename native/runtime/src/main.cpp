@@ -37,6 +37,26 @@ constexpr int MOUSE_EXIT_THRESHOLD = 15;
 
 constexpr int RESOURCE_BEHAVIOR = 905;
 constexpr int RESOURCE_INFO = 906;
+constexpr int RESOURCE_ELEMENTS = 907;
+
+// "OSEL" little endian: overlay elements drawn over the slideshow.
+constexpr std::uint32_t ELEMENTS_MAGIC = 0x4C45534F;
+constexpr std::uint32_t ELEMENTS_VERSION = 1;
+constexpr std::uint32_t MAX_ELEMENTS = 32;
+constexpr std::uint32_t ELEMENT_TEXT = 0;
+constexpr std::uint32_t ELEMENT_IMAGE = 1;
+constexpr std::uint32_t ELEMENT_WEB = 2;
+constexpr std::uint32_t MOTION_FIXED = 0;
+constexpr std::uint32_t MOTION_CORNERS = 1;
+constexpr std::uint32_t MOTION_FLOAT = 2;
+constexpr std::uint32_t ELEMENT_FLAG_TRANSPARENT = 1;
+constexpr std::size_t MAX_ELEMENT_SCRIPT = 65536;
+
+// Anchors 0-8: top left/center/right, center, bottom left/center/right,
+// center left, center right (7 and 8 were added after the first six).
+constexpr int ANCHOR_COLUMN[9] = {0, 1, 2, 1, 0, 1, 2, 0, 2};
+constexpr int ANCHOR_ROW[9] = {0, 0, 0, 1, 2, 2, 2, 1, 1};
+constexpr std::uint32_t CORNER_CYCLE[4] = {0, 2, 6, 4};
 
 // "OSBH" little endian: how the screen saver ends (OpenSCR >= 2.1).
 constexpr std::uint32_t BEHAVIOR_MAGIC = 0x4842534F;
@@ -137,7 +157,47 @@ struct TextLayer
     ComPtr<ID2D1SolidColorBrush> shadowBrush;
 };
 
+// Text layers read from the legacy resources; converted into elements.
 std::vector<TextLayer> g_textLayers;
+
+struct ElementHeader
+{
+    std::uint32_t type = ELEMENT_TEXT;
+    std::uint32_t position = 6;
+    std::uint32_t marginTop = 50;
+    std::uint32_t marginRight = 50;
+    std::uint32_t marginBottom = 50;
+    std::uint32_t marginLeft = 50;
+    std::uint32_t motion = MOTION_FIXED;
+    std::uint32_t speed = 60;           // pixels per second (floating)
+    std::uint32_t intervalMs = 15000;   // time on each corner
+    std::uint32_t opacity = 255;
+    std::uint32_t width = 0;            // image/web, pixels (0 = natural)
+    std::uint32_t height = 0;           // web, pixels
+    std::uint32_t zoomPercent = 100;    // web
+    std::uint32_t refreshSeconds = 0;   // web
+    std::uint32_t flags = 0;
+    std::uint32_t payloadSize = 0;
+};
+
+static_assert(sizeof(ElementHeader) == 64);
+
+struct Element
+{
+    ElementHeader header{};
+    TextLayer text;
+    const BYTE* imageData = nullptr;
+    DWORD imageSize = 0;
+    std::wstring url;
+    std::wstring script;
+    std::unique_ptr<WebPageSource> web;
+    ComPtr<ID2D1Bitmap> bitmap;
+    std::uint64_t frameId = 0;
+    float phaseX = 0.0f;
+    float phaseY = 0.0f;
+};
+
+std::vector<Element> g_elements;
 
 struct MediaSlot
 {
@@ -663,10 +723,11 @@ void LoadRuntimeConfig()
         2u
     );
 
+    // 0-10: one effect, 11: random among the mask, 12: mask in sequence.
     g_config.transitionMode = std::clamp(
         g_config.transitionMode,
         0u,
-        11u
+        12u
     );
 
     g_config.transitionMask &= 0x7FFu;
@@ -757,6 +818,27 @@ void StartMediaSources(HWND hwnd)
         }
     }
 
+    for (Element& element : g_elements)
+    {
+        if (element.header.type != ELEMENT_WEB || element.url.empty())
+        {
+            continue;
+        }
+        WebPageOptions options;
+        options.transparent = (element.header.flags & ELEMENT_FLAG_TRANSPARENT) != 0;
+        options.script = element.script;
+        options.zoomPercent = element.header.zoomPercent;
+        options.activeCaptureMs = 500;
+        element.web = std::make_unique<WebPageSource>(
+            element.url,
+            element.header.width > 0 ? element.header.width : 480,
+            element.header.height > 0 ? element.header.height : 270,
+            element.header.refreshSeconds,
+            options);
+        element.web->Start(g_instance, hwnd);
+        element.web->SetActive(true);  // overlays are always on screen
+    }
+
     for (std::size_t index = 0; index < g_media.size(); ++index)
     {
         MediaSlot& slot = g_media[index];
@@ -790,6 +872,14 @@ void StartMediaSources(HWND hwnd)
 
 void StopMediaSources()
 {
+    for (Element& element : g_elements)
+    {
+        if (element.web)
+        {
+            element.web->Close();
+            element.web.reset();
+        }
+    }
     for (MediaSlot& slot : g_media)
     {
         slot.video.reset();  // joins the decoder thread
@@ -835,7 +925,7 @@ ULONGLONG SlideDisplayMs(std::size_t index)
 void ClampTextConfig(TextConfig& config)
 {
     config.fontSize = std::clamp(config.fontSize, 8u, 300u);
-    config.position = std::clamp(config.position, 0u, 6u);
+    config.position = std::clamp(config.position, 0u, 8u);
     config.marginTop = std::clamp(config.marginTop, 0u, 500u);
     config.marginRight = std::clamp(config.marginRight, 0u, 500u);
     config.marginBottom = std::clamp(config.marginBottom, 0u, 500u);
@@ -910,7 +1000,150 @@ bool LoadTextLayersResource()
 }
 
 
-void LoadTextResources()
+bool IsWebUrl(const std::wstring& url)
+{
+    return _wcsnicmp(url.c_str(), L"https://", 8) == 0
+        || _wcsnicmp(url.c_str(), L"http://", 7) == 0;
+}
+
+
+void ClampElementHeader(ElementHeader& header)
+{
+    header.position = std::min(header.position, 8u);
+    header.marginTop = std::min(header.marginTop, 4000u);
+    header.marginRight = std::min(header.marginRight, 4000u);
+    header.marginBottom = std::min(header.marginBottom, 4000u);
+    header.marginLeft = std::min(header.marginLeft, 4000u);
+    header.motion = std::min(header.motion, MOTION_FLOAT);
+    header.speed = std::clamp(header.speed, 5u, 2000u);
+    header.intervalMs = std::clamp(header.intervalMs, 1000u, 3600000u);
+    header.opacity = std::min(header.opacity, 255u);
+    header.width = std::min(header.width, 7680u);
+    header.height = std::min(header.height, 4320u);
+    header.zoomPercent = std::clamp(header.zoomPercent, 25u, 400u);
+    header.refreshSeconds = std::min(header.refreshSeconds, 7u * 24u * 3600u);
+}
+
+
+// Layout of RESOURCE_ELEMENTS (little endian, every read bounds-checked):
+//   u32 magic, u32 version, u32 count
+//   count x { ElementHeader (64 bytes), payload (header.payloadSize bytes) }
+// Payloads: text = TextConfig + UTF-16 text; image = encoded image file;
+// web = u32 URL length (chars), UTF-16 URL, UTF-16 script (rest).
+bool LoadElementsResource()
+{
+    const BYTE* data = nullptr;
+    DWORD size = 0;
+    if (!GetResourceData(RESOURCE_ELEMENTS, data, size))
+    {
+        return false;
+    }
+
+    std::size_t offset = 0;
+    auto read = [&](void* target, std::size_t length) -> bool
+    {
+        if (length > size || offset > size - length)
+        {
+            return false;
+        }
+        CopyMemory(target, data + offset, length);
+        offset += length;
+        return true;
+    };
+
+    std::uint32_t header[3]{};
+    if (!read(header, sizeof(header))
+        || header[0] != ELEMENTS_MAGIC
+        || header[1] != ELEMENTS_VERSION)
+    {
+        return false;
+    }
+
+    const std::uint32_t count = std::min(header[2], MAX_ELEMENTS);
+    for (std::uint32_t index = 0; index < count; ++index)
+    {
+        Element element;
+        if (!read(&element.header, sizeof(ElementHeader)))
+        {
+            break;
+        }
+        const std::size_t payloadSize = element.header.payloadSize;
+        if (payloadSize > size - offset)
+        {
+            break;
+        }
+        const BYTE* payload = data + offset;
+        offset += payloadSize;
+        ClampElementHeader(element.header);
+
+        if (element.header.type == ELEMENT_TEXT)
+        {
+            if (payloadSize < sizeof(TextConfig)
+                || (payloadSize - sizeof(TextConfig)) % sizeof(wchar_t) != 0)
+            {
+                continue;
+            }
+            CopyMemory(&element.text.config, payload, sizeof(TextConfig));
+            const std::size_t chars = std::min<std::size_t>(
+                (payloadSize - sizeof(TextConfig)) / sizeof(wchar_t), MAX_TEXT_CHARS);
+            element.text.textTemplate.assign(
+                reinterpret_cast<const wchar_t*>(payload + sizeof(TextConfig)), chars);
+            ClampTextConfig(element.text.config);
+            element.text.config.enabled = 1;
+            element.text.config.position = element.header.position;
+            if (element.text.textTemplate.empty())
+            {
+                continue;
+            }
+        }
+        else if (element.header.type == ELEMENT_IMAGE)
+        {
+            if (payloadSize == 0)
+            {
+                continue;
+            }
+            element.imageData = payload;
+            element.imageSize = static_cast<DWORD>(payloadSize);
+        }
+        else if (element.header.type == ELEMENT_WEB)
+        {
+            std::uint32_t urlChars = 0;
+            if (payloadSize < sizeof(urlChars))
+            {
+                continue;
+            }
+            CopyMemory(&urlChars, payload, sizeof(urlChars));
+            const std::size_t urlBytes = static_cast<std::size_t>(urlChars) * sizeof(wchar_t);
+            if (urlChars == 0 || urlChars > MAX_URL_CHARS
+                || urlBytes > payloadSize - sizeof(urlChars))
+            {
+                continue;
+            }
+            const wchar_t* text = reinterpret_cast<const wchar_t*>(payload + sizeof(urlChars));
+            element.url.assign(text, urlChars);
+            const std::size_t scriptChars = std::min<std::size_t>(
+                (payloadSize - sizeof(urlChars) - urlBytes) / sizeof(wchar_t), MAX_ELEMENT_SCRIPT);
+            element.script.assign(text + urlChars, scriptChars);
+            if (!IsWebUrl(element.url))
+            {
+                continue;
+            }
+        }
+        else
+        {
+            continue;
+        }
+
+        // Different starting points for floating elements.
+        element.phaseX = 7919.0f * static_cast<float>(index + 1);
+        element.phaseY = 6271.0f * static_cast<float>(index + 1);
+        g_elements.push_back(std::move(element));
+    }
+    return true;
+}
+
+
+void LoadLegacyTextLayers()
 {
     if (LoadTextLayersResource())
     {
@@ -948,6 +1181,30 @@ void LoadTextResources()
     {
         g_textLayers.push_back(std::move(layer));
     }
+}
+
+
+// Elements (OpenSCR >= 2.1) or, for older screen savers, their text layers.
+void LoadTextResources()
+{
+    if (LoadElementsResource())
+    {
+        return;
+    }
+    LoadLegacyTextLayers();
+    for (TextLayer& layer : g_textLayers)
+    {
+        Element element;
+        element.header.type = ELEMENT_TEXT;
+        element.header.position = layer.config.position;
+        element.header.marginTop = layer.config.marginTop;
+        element.header.marginRight = layer.config.marginRight;
+        element.header.marginBottom = layer.config.marginBottom;
+        element.header.marginLeft = layer.config.marginLeft;
+        element.text = std::move(layer);
+        g_elements.push_back(std::move(element));
+    }
+    g_textLayers.clear();
 }
 
 // ============================================================
@@ -1346,7 +1603,7 @@ D2D1_COLOR_F ColorFromArgb(
 
 HRESULT CreateTextResources()
 {
-    if (g_textLayers.empty())
+    if (g_elements.empty())
     {
         return S_OK;
     }
@@ -1366,8 +1623,13 @@ HRESULT CreateTextResources()
         }
     }
 
-    for (TextLayer& layer : g_textLayers)
+    for (Element& element : g_elements)
     {
+        if (element.header.type != ELEMENT_TEXT)
+        {
+            continue;
+        }
+        TextLayer& layer = element.text;
         if (!layer.format)
         {
             hr = g_writeFactory->CreateTextFormat(
@@ -1815,216 +2077,280 @@ HRESULT LoadBitmapFromMemory(
 // Text rendering
 // ============================================================
 
-void ConfigureTextAlignment(TextLayer& layer)
+float Triangle(float distance, float range)
 {
-    const std::uint32_t position = layer.config.position;
-    DWRITE_TEXT_ALIGNMENT horizontal = DWRITE_TEXT_ALIGNMENT_TRAILING;
-    if (position == 0 || position == 4)
-        horizontal = DWRITE_TEXT_ALIGNMENT_LEADING;
-    else if (position == 1 || position == 3 || position == 5)
-        horizontal = DWRITE_TEXT_ALIGNMENT_CENTER;
-
-    DWRITE_PARAGRAPH_ALIGNMENT vertical = DWRITE_PARAGRAPH_ALIGNMENT_FAR;
-    if (position <= 2)
-        vertical = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
-    else if (position == 3)
-        vertical = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
-
-    layer.format->SetTextAlignment(horizontal);
-    layer.format->SetParagraphAlignment(vertical);
+    if (range <= 0.0f)
+    {
+        return 0.0f;
+    }
+    const float period = range * 2.0f;
+    float value = std::fmod(distance, period);
+    if (value < 0.0f)
+    {
+        value += period;
+    }
+    return value <= range ? value : period - value;
 }
 
 
-void DrawTextInMonitor(
+// Anchor in use now; alpha receives the fade of a corner change.
+std::uint32_t CurrentAnchor(const Element& element, float& alpha)
+{
+    alpha = 1.0f;
+    const ElementHeader& header = element.header;
+    if (header.motion != MOTION_CORNERS)
+    {
+        return header.position;
+    }
+    const ULONGLONG elapsed = GetTickCount64() - g_startedAt;
+    const ULONGLONG interval = header.intervalMs;
+    std::size_t start = 0;
+    for (std::size_t index = 0; index < 4; ++index)
+    {
+        if (CORNER_CYCLE[index] == header.position)
+        {
+            start = index;
+        }
+    }
+    const float inPhase = static_cast<float>(elapsed % interval);
+    const float fadeMs = 400.0f;
+    alpha = std::clamp(
+        std::min(inPhase, static_cast<float>(interval) - inPhase) / fadeMs, 0.0f, 1.0f);
+    return CORNER_CYCLE[(start + elapsed / interval) % 4];
+}
+
+
+// Top-left corner of an element box inside the monitor minus margins.
+D2D1_POINT_2F PlaceElement(
+    const Element& element,
+    std::uint32_t anchor,
     const RECT& monitor,
-    TextLayer& layer
+    float width,
+    float height
+)
+{
+    const ElementHeader& header = element.header;
+    const float left = static_cast<float>(monitor.left) + static_cast<float>(header.marginLeft);
+    const float top = static_cast<float>(monitor.top) + static_cast<float>(header.marginTop);
+    const float rangeX = std::max(
+        0.0f, static_cast<float>(monitor.right) - static_cast<float>(header.marginRight) - left - width);
+    const float rangeY = std::max(
+        0.0f, static_cast<float>(monitor.bottom) - static_cast<float>(header.marginBottom) - top - height);
+
+    if (header.motion == MOTION_FLOAT)
+    {
+        // Moves diagonally and bounces on the edges (different speeds on
+        // each axis, so the path does not repeat quickly).
+        const float seconds = static_cast<float>(GetTickCount64() - g_startedAt) / 1000.0f;
+        const float speed = static_cast<float>(header.speed);
+        return D2D1::Point2F(
+            left + Triangle(element.phaseX + speed * seconds, rangeX),
+            top + Triangle(element.phaseY + speed * 0.77f * seconds, rangeY));
+    }
+    return D2D1::Point2F(
+        left + rangeX * static_cast<float>(ANCHOR_COLUMN[anchor]) / 2.0f,
+        top + rangeY * static_cast<float>(ANCHOR_ROW[anchor]) / 2.0f);
+}
+
+
+// Parses [b], [i] and [size=N] and returns the formatted layout.
+ComPtr<IDWriteTextLayout> BuildTextLayout(
+    TextLayer& layer,
+    const std::wstring& text,
+    float maxWidth,
+    float maxHeight,
+    DWRITE_TEXT_ALIGNMENT alignment
 )
 {
     const TextConfig& config = layer.config;
-    if (
-        !config.enabled
-        || layer.textTemplate.empty()
-        || !layer.format
-        || !layer.textBrush
-        || (config.shadowEnabled && !layer.shadowBrush)
-    )
+    std::wstring plain;
+    struct FormatRange
     {
-        return;
-    }
+        std::size_t start;
+        std::size_t length;
+        bool bold;
+        bool italic;
+        float size;
+    };
+    std::vector<FormatRange> ranges;
+    bool bold = false;
+    bool italic = false;
+    float size = static_cast<float>(config.fontSize);
+    std::size_t rangeStart = 0;
+    bool rangeBold = bold;
+    bool rangeItalic = italic;
+    float rangeSize = size;
 
-
-    const std::wstring text =
-        RenderVariables(
-            layer.textTemplate
-        );
-
-
-    if (text.empty())
+    auto flush = [&]()
     {
-        return;
-    }
-
-
-    ConfigureTextAlignment(layer);
-
-
-    const D2D1_RECT_F textRect =
-        D2D1::RectF(
-
-            static_cast<float>(
-                monitor.left
-            )
-            + static_cast<float>(config.marginLeft),
-
-            static_cast<float>(
-                monitor.top
-            )
-            + static_cast<float>(config.marginTop),
-
-            static_cast<float>(
-                monitor.right
-            )
-            - static_cast<float>(config.marginRight),
-
-            static_cast<float>(
-                monitor.bottom
-            )
-            - static_cast<float>(config.marginBottom)
-        );
-
-
-    auto drawText = [&](ID2D1SolidColorBrush* brush, float offsetX, float offsetY)
-    {
-        std::wstring plain;
-        struct FormatRange
+        if (rangeStart < plain.size())
         {
-            std::size_t start;
-            std::size_t length;
-            bool bold;
-            bool italic;
-            float size;
-        };
-        std::vector<FormatRange> ranges;
-        bool bold = false;
-        bool italic = false;
-        float size = static_cast<float>(config.fontSize);
-        std::size_t rangeStart = 0;
-        bool rangeBold = bold;
-        bool rangeItalic = italic;
-        float rangeSize = size;
+            ranges.push_back({rangeStart, plain.size() - rangeStart, rangeBold, rangeItalic, rangeSize});
+        }
+        rangeStart = plain.size();
+        rangeBold = bold;
+        rangeItalic = italic;
+        rangeSize = size;
+    };
 
-        auto flush = [&]()
+    for (std::size_t index = 0; index < text.size();)
+    {
+        if (text[index] == L'[')
         {
-            if (rangeStart < plain.size())
+            const std::size_t end = text.find(L']', index);
+            if (end != std::wstring::npos)
             {
-                ranges.push_back({
-                    rangeStart,
-                    plain.size() - rangeStart,
-                    rangeBold,
-                    rangeItalic,
-                    rangeSize,
-                });
-            }
-            rangeStart = plain.size();
-            rangeBold = bold;
-            rangeItalic = italic;
-            rangeSize = size;
-        };
-
-        auto startFormattedRange = [&]()
-        {
-            rangeStart = plain.size();
-            rangeBold = bold;
-            rangeItalic = italic;
-            rangeSize = size;
-        };
-
-        for (std::size_t index = 0; index < text.size();)
-        {
-            if (text[index] == L'[')
-            {
-                const std::size_t end = text.find(L']', index);
-                if (end != std::wstring::npos)
+                const std::wstring tag = text.substr(index, end - index + 1);
+                bool recognized = true;
+                if (tag == L"[b]") bold = true;
+                else if (tag == L"[/b]") bold = false;
+                else if (tag == L"[i]") italic = true;
+                else if (tag == L"[/i]") italic = false;
+                else if (tag.rfind(L"[size=", 0) == 0 && tag.back() == L']')
                 {
-                    const std::wstring tag = text.substr(index, end - index + 1);
-                    bool recognized = true;
-                    if (tag == L"[b]") bold = true;
-                    else if (tag == L"[/b]") bold = false;
-                    else if (tag == L"[i]") italic = true;
-                    else if (tag == L"[/i]") italic = false;
-                    else if (tag.rfind(L"[size=", 0) == 0 && tag.back() == L']')
+                    try
                     {
-                        try
-                        {
-                            const float parsed = std::stof(tag.substr(6, tag.size() - 7));
-                            // Reject NaN/inf and bound the size like fontSize,
-                            // so a crafted tag cannot request a huge GDI font.
-                            if (std::isfinite(parsed))
-                                size = std::clamp(parsed, 8.0f, 300.0f);
-                            else
-                                recognized = false;
-                        }
-                        catch (...) { recognized = false; }
+                        const float parsed = std::stof(tag.substr(6, tag.size() - 7));
+                        // Reject NaN/inf and bound the size like fontSize.
+                        if (std::isfinite(parsed))
+                            size = std::clamp(parsed, 8.0f, 300.0f);
+                        else
+                            recognized = false;
                     }
-                    else if (tag == L"[/size]") size = static_cast<float>(config.fontSize);
-                    else recognized = false;
-                    if (recognized)
-                    {
-                        flush();
-                        startFormattedRange();
-                        index = end + 1;
-                        continue;
-                    }
+                    catch (...) { recognized = false; }
+                }
+                else if (tag == L"[/size]") size = static_cast<float>(config.fontSize);
+                else recognized = false;
+                if (recognized)
+                {
+                    flush();
+                    index = end + 1;
+                    continue;
                 }
             }
-            plain.push_back(text[index++]);
         }
-        flush();
+        plain.push_back(text[index++]);
+    }
+    flush();
 
-        ComPtr<IDWriteTextLayout> layout;
-        const float width = textRect.right - textRect.left;
-        const float height = textRect.bottom - textRect.top;
-        if (FAILED(g_writeFactory->CreateTextLayout(
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(g_writeFactory->CreateTextLayout(
             plain.c_str(), static_cast<UINT32>(plain.size()), layer.format.Get(),
-            width, height, layout.GetAddressOf())) )
+            maxWidth, maxHeight, layout.GetAddressOf())))
+    {
+        return nullptr;
+    }
+    layout->SetTextAlignment(alignment);
+    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    for (const FormatRange& range : ranges)
+    {
+        const DWRITE_TEXT_RANGE textRange{
+            static_cast<UINT32>(range.start),
+            static_cast<UINT32>(range.length),
+        };
+        layout->SetFontWeight(
+            range.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL, textRange);
+        layout->SetFontStyle(
+            range.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL, textRange);
+        layout->SetFontSize(range.size, textRange);
+    }
+    return layout;
+}
+
+
+void DrawElementInMonitor(
+    const RECT& monitor,
+    Element& element
+)
+{
+    const ElementHeader& header = element.header;
+    const float availableWidth = std::max(
+        1.0f,
+        static_cast<float>(monitor.right - monitor.left)
+            - static_cast<float>(header.marginLeft + header.marginRight));
+    const float availableHeight = std::max(
+        1.0f,
+        static_cast<float>(monitor.bottom - monitor.top)
+            - static_cast<float>(header.marginTop + header.marginBottom));
+    float fade = 1.0f;
+    const std::uint32_t anchor = CurrentAnchor(element, fade);
+    const float opacity = static_cast<float>(header.opacity) / 255.0f * fade;
+    if (opacity <= 0.0f)
+    {
+        return;
+    }
+
+    if (header.type == ELEMENT_TEXT)
+    {
+        TextLayer& layer = element.text;
+        if (layer.textTemplate.empty() || !layer.format || !layer.textBrush
+            || (layer.config.shadowEnabled && !layer.shadowBrush))
         {
             return;
         }
-
-        for (const FormatRange& range : ranges)
+        const std::wstring text = RenderVariables(layer.textTemplate);
+        if (text.empty())
         {
-            const DWRITE_TEXT_RANGE textRange{
-                static_cast<UINT32>(range.start),
-                static_cast<UINT32>(range.length),
-            };
-            layout->SetFontWeight(
-                range.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-                textRange
-            );
-            layout->SetFontStyle(
-                range.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
-                textRange
-            );
-            layout->SetFontSize(range.size, textRange);
+            return;
         }
+        const int column = header.motion == MOTION_FLOAT ? 0 : ANCHOR_COLUMN[anchor];
+        const DWRITE_TEXT_ALIGNMENT alignment = column == 0
+            ? DWRITE_TEXT_ALIGNMENT_LEADING
+            : (column == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_TRAILING);
+        ComPtr<IDWriteTextLayout> layout =
+            BuildTextLayout(layer, text, availableWidth, availableHeight, alignment);
+        if (!layout)
+        {
+            return;
+        }
+        DWRITE_TEXT_METRICS metrics{};
+        layout->GetMetrics(&metrics);
+        const D2D1_POINT_2F box = PlaceElement(
+            element, anchor, monitor, metrics.width, std::min(metrics.height, availableHeight));
+        const D2D1_POINT_2F origin = D2D1::Point2F(box.x - metrics.left, box.y - metrics.top);
 
+        if (layer.config.shadowEnabled && layer.shadowBrush)
+        {
+            layer.shadowBrush->SetOpacity(opacity);
+            g_renderTarget->DrawTextLayout(
+                D2D1::Point2F(
+                    origin.x + static_cast<float>(layer.config.shadowOffsetX),
+                    origin.y + static_cast<float>(layer.config.shadowOffsetY)),
+                layout.Get(), layer.shadowBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        layer.textBrush->SetOpacity(opacity);
         g_renderTarget->DrawTextLayout(
-            D2D1::Point2F(textRect.left + offsetX, textRect.top + offsetY),
-            layout.Get(),
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP
-        );
-    };
-
-    if (config.shadowEnabled && layer.shadowBrush)
-    {
-        drawText(
-            layer.shadowBrush.Get(),
-            static_cast<float>(config.shadowOffsetX),
-            static_cast<float>(config.shadowOffsetY)
-        );
+            origin, layout.Get(), layer.textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        return;
     }
-    drawText(layer.textBrush.Get(), 0.0f, 0.0f);
+
+    ID2D1Bitmap* bitmap = element.bitmap.Get();
+    if (!bitmap)
+    {
+        return;
+    }
+    const D2D1_SIZE_F natural = bitmap->GetSize();
+    if (natural.width <= 0.0f || natural.height <= 0.0f)
+    {
+        return;
+    }
+    float width = header.width > 0 ? static_cast<float>(header.width) : natural.width;
+    float height = width * natural.height / natural.width;
+    if (header.type == ELEMENT_WEB && header.height > 0)
+    {
+        height = static_cast<float>(header.height);
+    }
+    // Never larger than the area inside the margins.
+    const float scale = std::min({1.0f, availableWidth / width, availableHeight / height});
+    width *= scale;
+    height *= scale;
+
+    const D2D1_POINT_2F box = PlaceElement(element, anchor, monitor, width, height);
+    g_renderTarget->DrawBitmap(
+        bitmap,
+        D2D1::RectF(box.x, box.y, box.x + width, box.y + height),
+        opacity,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
 
@@ -2053,6 +2379,18 @@ void LoadAllBitmaps()
             RESOURCE_IMAGE_START + static_cast<int>(index),
             g_bitmaps[index]
         );
+    }
+
+
+    // Overlay images; web captures arrive later (UpdateElements).
+    for (Element& element : g_elements)
+    {
+        element.bitmap.Reset();
+        element.frameId = 0;
+        if (element.header.type == ELEMENT_IMAGE && element.imageData)
+        {
+            LoadBitmapFromMemory(element.imageData, element.imageSize, element.bitmap);
+        }
     }
 
 
@@ -2400,11 +2738,11 @@ void DrawBitmapInMonitor(
         ->PopAxisAlignedClip();
 }
 
-std::uint32_t ResolveTransitionMode()
+std::uint32_t ResolveTransitionMode(std::size_t monitorIndex)
 {
     if (
         g_config.transitionMode
-        !=
+        <
         11
     )
     {
@@ -2430,7 +2768,18 @@ std::uint32_t ResolveTransitionMode()
 
     if (available.empty())
     {
-        return 6;
+        return 0;
+    }
+
+    if (g_config.transitionMode == 12)
+    {
+        // Selected effects in order, independently on each monitor.
+        static std::vector<std::size_t> next;
+        if (next.size() <= monitorIndex)
+        {
+            next.resize(monitorIndex + 1, 0);
+        }
+        return available[next[monitorIndex]++ % available.size()];
     }
 
     std::uniform_int_distribution<std::size_t> distribution(
@@ -2971,9 +3320,9 @@ void Render(
 
     for (const RECT& monitor : g_monitors)
     {
-        for (TextLayer& layer : g_textLayers)
+        for (Element& element : g_elements)
         {
-            DrawTextInMonitor(monitor, layer);
+            DrawElementInMonitor(monitor, element);
         }
     }
 
@@ -3005,11 +3354,43 @@ void Render(
 // Slideshow
 // ============================================================
 
+// Refreshes web element captures; true when the overlays must repaint.
+bool UpdateElements()
+{
+    bool repaint = false;
+    for (Element& element : g_elements)
+    {
+        if (element.header.motion != MOTION_FIXED)
+        {
+            repaint = true;
+        }
+        if (!element.web)
+        {
+            continue;
+        }
+        element.web->Tick();
+        if (g_renderTarget && element.web->TakeCapture(g_frameBuffer, element.frameId))
+        {
+            ComPtr<ID2D1Bitmap> capture;
+            if (SUCCEEDED(LoadBitmapFromMemory(
+                    g_frameBuffer.data(), static_cast<DWORD>(g_frameBuffer.size()), capture)))
+            {
+                element.bitmap = capture;
+                repaint = true;
+            }
+        }
+    }
+    return repaint;
+}
+
+
 void UpdateSlideshow(
     HWND hwnd
 )
 {
-    const bool dynamicVisible = UpdateMediaFrames();
+    const bool mediaVisible = UpdateMediaFrames();
+    const bool elementsChanged = UpdateElements();
+    const bool dynamicVisible = mediaVisible || elementsChanged;
 
     if (g_imageOrder.size() <= 1 || g_monitorStates.empty())
     {
@@ -3033,7 +3414,7 @@ void UpdateSlideshow(
                 continue;
             }
 
-            state.activeTransitionMode = ResolveTransitionMode();
+            state.activeTransitionMode = ResolveTransitionMode(monitorIndex);
             state.transitioning = true;
             state.transitionStartedAt = now;
         }
@@ -3059,11 +3440,12 @@ void ReleaseDeviceResources()
     g_bitmaps.clear();
 
 
-    for (TextLayer& layer : g_textLayers)
+    for (Element& element : g_elements)
     {
-        layer.textBrush.Reset();
-        layer.shadowBrush.Reset();
-        layer.format.Reset();
+        element.text.textBrush.Reset();
+        element.text.shadowBrush.Reset();
+        element.text.format.Reset();
+        element.bitmap.Reset();
     }
 
 
@@ -3333,7 +3715,7 @@ LRESULT CALLBACK WindowProc(
                 TEXT_TIMER_ID
             )
             {
-                if (!g_textLayers.empty())
+                if (!g_elements.empty())
                 {
                     InvalidateRect(
                         hwnd,
