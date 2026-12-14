@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.5"
+  #define MyAppVersion "2.1.0"
 #endif
 #ifndef SourceDir
   #error SourceDir must point to the OpenSCR onedir release

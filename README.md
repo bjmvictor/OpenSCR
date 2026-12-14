@@ -20,7 +20,9 @@
   <p align="center">
     <strong>Open-source Windows screen saver creator</strong>
     <br />
-    Create screen savers with images, formatted text,
+    <em>Free and open source, forever.</em>
+    <br />
+    Create screen savers with images, videos, web pages, formatted text,
     dynamic variables, and transition effects
     <br /><br />
     <a href="https://github.com/bjmvictor/OpenSCR/releases/latest"><strong>Download latest release</strong></a>
@@ -33,13 +35,26 @@
 
 ---
 
+**OpenSCR is your screen saver creator, free and open source forever.**
+Anyone can use, study, modify, and share it under the [MIT License](LICENSE).
+
 ## Features
 
 - Image slideshows with transitions effects.
+- Videos (MP4, M4V, MOV, WMV, AVI, MKV; up to 30 MB each) embedded in the
+  `.scr`, played without sound, optionally until they end.
+- Web content: full web pages from the internet or the intranet, shown live
+  with Microsoft Edge WebView2 and optionally reloaded periodically.
 - Native multi-monitor preview and `.scr` export.
 - Formatted text with date, time, computer, and user variables. Date, time,
   weekday, and month output follows the Windows regional settings.
 - Configurable position, color, margins, and shadow.
+- Multiple independent texts, each with its own position and formatting.
+- Screen saver name (shown in the Windows screen saver list), author, version,
+  and description.
+- Configurable exit: mouse movement and sensitivity, clicks, any key, a typed
+  sequence, or ignoring the keyboard; optional mouse pointer and computer lock
+  on exit.
 - Fade, gradient, zoom, slide, pixel, dissolve, glitch, and blinds transition effects.
 - Project files, recent files, light and dark themes, and save protection.
 - Brazilian Portuguese, English, Spanish, French, Chinese, and Japanese.
@@ -55,7 +70,9 @@ The same installer supports:
 - Windows 11 x64;
 - Windows Server 2016 build 14393 or newer;
 
-Windows 32-bit is not supported.
+Windows 32-bit is not supported. Web page slides need the Microsoft Edge
+WebView2 Runtime, which is included in Windows 11 and installed on most
+Windows 10 computers.
 
 ## Development
 
@@ -80,9 +97,10 @@ python build_installer.py
 ```
 
 Rebuilding the native runtime requires CMake, Visual Studio 2022 Build Tools
-with Desktop C++, and a Windows SDK. The default `onedir` package is recommended
-for distribution; set `OPENSCR_ONEFILE=1` only when a single executable is
-required.
+with Desktop C++, and a Windows SDK. `build_native_runtime.py` downloads the
+Microsoft WebView2 SDK from nuget.org and verifies its SHA-512 hash. The default
+`onedir` package is recommended for distribution; set `OPENSCR_ONEFILE=1` only
+when a single executable is required.
 
 ## Linux
 
@@ -103,7 +121,7 @@ workflow.
 
 ## License
 
-OpenSCR 2.0.5 is developed by **Benjamin Victor** and distributed under the
+OpenSCR 2.1.0 is developed by **Benjamin Victor** and distributed under the
 [MIT License](LICENSE).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>

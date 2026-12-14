@@ -3,14 +3,20 @@ name: Build releases
 on:
   workflow_dispatch:
   push:
-    tags: ["v*"]
+    # Release tags: 2.1.0 (current convention) or v2.1.0.
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "v*"
+
+permissions:
+  contents: read
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2019, ubuntu-22.04]
+        os: [windows-2022, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -18,6 +24,16 @@ jobs:
         with:
           python-version: "3.10"
           cache: pip
+      - name: Check that the tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(python -c "import re; print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('build_openscr.py', encoding='utf-8').read()).group(1))")
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match APP_VERSION $version in build_openscr.py"
+            exit 1
+          fi
       - run: python -m pip install --upgrade pip
       - run: pip install -r requirements.txt
       - name: Rebuild native Windows runtime
@@ -29,6 +45,13 @@ jobs:
       - name: Build Windows portable application and installer
         if: runner.os == 'Windows'
         run: python build_installer.py
+      - name: Package Windows portable application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $portable = Get-ChildItem release -Directory -Filter "OpenSCR-*-Windows-*-Portable" | Select-Object -First 1
+          if (-not $portable) { throw "Portable folder not found in release/" }
+          Compress-Archive -Path $portable.FullName -DestinationPath "release/$($portable.Name).zip" -Force
       - name: Build Linux portable application
         if: runner.os == 'Linux'
         env:
@@ -46,5 +69,48 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: OpenSCR-${{ runner.os }}-x64
-          path: release/*
+          path: |
+            release/*.zip
+            release/*-Setup.exe
+            release/*-Linux-*-Portable
           if-no-files-found: error
+
+  # Publishes the GitHub release when a tag is pushed. The Windows files are
+  # required; the Linux build is attached when it succeeds.
+  release:
+    needs: build
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          shopt -s nullglob
+          windows=(artifacts/*-Windows-*-Portable.zip artifacts/*-Windows-*-Setup.exe)
+          linux=(artifacts/*-Linux-*-Portable)
+          if [ "${#windows[@]}" -ne 2 ]; then
+            echo "::error::Windows portable zip and installer are required to publish the release"
+            exit 1
+          fi
+          notes="docs/releases/${version}.md"
+          if [ ! -f "$notes" ]; then
+            notes="$RUNNER_TEMP/notes.md"
+            echo "OpenSCR ${version}" > "$notes"
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${windows[@]}" "${linux[@]}" --clobber
+          else
+            gh release create "$TAG" "${windows[@]}" "${linux[@]}" \
+              --title "v${version}" --notes-file "$notes" --verify-tag --latest
+          fi
