@@ -12,7 +12,7 @@ from pathlib import Path
 # ============================================================
 
 APP_NAME = "OpenSCR"
-APP_VERSION = "2.0.5"
+APP_VERSION = "2.1.0"
 
 
 ROOT_DIR = Path(
@@ -260,6 +260,9 @@ def build():
         "PySide2.QtGui",
         "--hidden-import",
         "PySide2.QtWidgets",
+        # SVG icons of the editor (ui_icons.py).
+        "--hidden-import",
+        "PySide2.QtSvg",
         "--exclude-module",
         "numpy",
         "--exclude-module",
