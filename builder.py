@@ -1,3 +1,4 @@
+import json
 import math
 import re
 import sys
@@ -9,7 +10,7 @@ from urllib.parse import urlsplit
 # editor never produces values the screen saver would silently change.
 TEXT_SIZE_MIN = 8
 TEXT_SIZE_MAX = 300
-MARGIN_MAX = 500
+MARGIN_MAX = 2000
 SHADOW_OFFSET_LIMIT = 100
 DISPLAY_SECONDS_RANGE = (1.0, 3600.0)
 TRANSITION_SECONDS_RANGE = (0.1, 30.0)
@@ -305,6 +306,7 @@ def sanitize_general(config):
 TEXT_POSITIONS = (
     "top_left", "top_center", "top_right", "center",
     "bottom_left", "bottom_center", "bottom_right",
+    "center_left", "center_right",
 )
 MAX_TEXT_LAYERS = 32
 MAX_LAYER_NAME = 80
@@ -394,6 +396,205 @@ def normalize_text_layers(config):
     return [sanitize_text_layer(legacy)]
 
 
+# ------------------------------------------------------------
+# Elements: texts, images and web pages drawn over the slideshow
+# ------------------------------------------------------------
+
+ELEMENT_TYPES = ("text", "image", "web")
+MOTION_MODES = ("fixed", "corners", "float")
+MAX_ELEMENTS = MAX_TEXT_LAYERS
+MAX_WEB_ELEMENTS = 4
+MAX_ELEMENT_IMAGE_BYTES = 20 * 1024 * 1024
+ELEMENT_SIZE_RANGE = (0, 7680)
+WEB_ELEMENT_SIZE_RANGE = (32, 3840)
+WEB_ZOOM_RANGE = (25, 400)
+MOTION_SPEED_RANGE = (5, 2000)
+MOTION_INTERVAL_RANGE = (1, 3600)
+MAX_CSS_SELECTOR = 300
+MAX_CUSTOM_CSS = 5000
+TRANSITION_EFFECTS = (
+    "fade", "slide_left", "slide_right", "zoom", "gradient", "slide_up",
+    "slide_down", "pixel", "dissolve", "glitch", "blinds",
+)
+
+
+def default_element(kind="text", name="Texto 1", position="bottom_right"):
+    if kind == "text":
+        element = default_text_layer(name, "", position)
+    else:
+        element = {
+            "name": name,
+            "enabled": True,
+            "position": position,
+            "margin": {"top": 50, "right": 50, "bottom": 50, "left": 50},
+        }
+    element.update({
+        "type": kind,
+        "motion": "fixed",
+        "speed": 60,
+        "interval_seconds": 15,
+        "opacity": 100,
+    })
+    if kind == "image":
+        element.update({"path": "", "width": 320})
+    elif kind == "web":
+        element.update({
+            "url": "", "width": 480, "height": 270, "zoom": 100,
+            "refresh_minutes": 0, "transparent": True, "selector": "", "css": "",
+        })
+    return element
+
+
+def sanitize_selector(value):
+    """A CSS selector placed inside :is(...) of the injected style sheet.
+    Braces, "<", semicolons and line breaks could break out of the rule."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()[:MAX_CSS_SELECTOR]
+    if any(char in value for char in "{}<\n\r;") or any(ord(char) < 0x20 for char in value):
+        return ""
+    return value
+
+
+def sanitize_element(element, index=0):
+    """Typed, bounded copy of one element (legacy text layers have no type)."""
+    if not isinstance(element, dict):
+        element = {}
+    kind = sanitize_choice(element.get("type", "text"), ELEMENT_TYPES, "text")
+    if kind == "text":
+        clean = sanitize_text_layer(element, index)
+    else:
+        base = sanitize_text_layer(element, index)
+        clean = {key: base[key] for key in ("name", "enabled", "position", "margin")}
+    defaults = default_element(kind, clean["name"], clean["position"])
+    for key, value in defaults.items():
+        clean.setdefault(key, value)
+    clean["type"] = kind
+    clean["motion"] = sanitize_choice(element.get("motion"), MOTION_MODES, "fixed")
+    clean["speed"] = clamp_number(element.get("speed", 60), *MOTION_SPEED_RANGE, 60)
+    clean["interval_seconds"] = clamp_number(
+        element.get("interval_seconds", 15), *MOTION_INTERVAL_RANGE, 15
+    )
+    clean["opacity"] = clamp_number(element.get("opacity", 100), 0, 100, 100)
+    if kind == "image":
+        path = element.get("path")
+        clean["path"] = path if isinstance(path, str) else ""
+        clean["width"] = clamp_number(element.get("width", 320), *ELEMENT_SIZE_RANGE, 320)
+    elif kind == "web":
+        clean["url"] = sanitize_url(element.get("url")) or ""
+        clean["width"] = clamp_number(element.get("width", 480), *WEB_ELEMENT_SIZE_RANGE, 480)
+        clean["height"] = clamp_number(element.get("height", 270), *WEB_ELEMENT_SIZE_RANGE, 270)
+        clean["zoom"] = clamp_number(element.get("zoom", 100), *WEB_ZOOM_RANGE, 100)
+        clean["refresh_minutes"] = clamp_number(
+            element.get("refresh_minutes", 0), *WEB_REFRESH_MINUTES_RANGE, 0
+        )
+        clean["transparent"] = bool(element.get("transparent", True))
+        clean["selector"] = sanitize_selector(element.get("selector"))
+        css = element.get("css")
+        clean["css"] = css[:MAX_CUSTOM_CSS] if isinstance(css, str) else ""
+    return clean
+
+
+def normalize_elements(config):
+    """Elements of a project: "elements" (2.1+) or the text layers of older
+    projects, converted into text elements."""
+    elements = config.get("elements")
+    if isinstance(elements, list):
+        return [
+            sanitize_element(element, index)
+            for index, element in enumerate(elements[:MAX_ELEMENTS])
+        ]
+    return [sanitize_element(layer, index)
+            for index, layer in enumerate(normalize_text_layers(config))]
+
+
+def web_element_script(element):
+    """JavaScript injected into the page of a web element: transparent page
+    background, optionally only the part matched by a CSS selector (moved to
+    the top-left corner), and extra CSS written by the user."""
+    rules = ["::-webkit-scrollbar { display: none !important; }"]
+    if element["transparent"]:
+        rules.append(
+            "html, body { background: transparent !important; "
+            "background-color: transparent !important; }"
+        )
+    selector = element["selector"]
+    if selector:
+        target = f":is({selector})"
+        rules.append(
+            "html, body { overflow: hidden !important; } "
+            "body * { visibility: hidden !important; } "
+            f"{target}, {target} * {{ visibility: visible !important; }} "
+            f"{target} {{ position: fixed !important; left: 0 !important; "
+            "top: 0 !important; margin: 0 !important; "
+            "z-index: 2147483647 !important; }"
+        )
+    if element["css"].strip():
+        rules.append(element["css"])
+    css = "\n".join(rules)
+    return (
+        "(() => {\n"
+        f"  const css = {json.dumps(css)};\n"
+        "  const apply = () => {\n"
+        "    if (!document.documentElement || document.getElementById('openscr-overlay-style')) return;\n"
+        "    const style = document.createElement('style');\n"
+        "    style.id = 'openscr-overlay-style';\n"
+        "    style.textContent = css;\n"
+        "    (document.head || document.documentElement).appendChild(style);\n"
+        "  };\n"
+        "  apply();\n"
+        "  document.addEventListener('DOMContentLoaded', apply);\n"
+        "})();"
+    )
+
+
+def validate_elements(elements):
+    """Elements ready to build: enabled, complete and within the limits."""
+    ready = []
+    for element in elements:
+        if not element["enabled"]:
+            continue
+        kind = element["type"]
+        if kind == "text" and not element["text"]:
+            continue
+        if kind == "image":
+            path = element["path"]
+            if not path or not is_supported_image(path):
+                raise RuntimeError(f"Imagem inválida no elemento \"{element['name']}\".")
+            try:
+                size = Path(path).stat().st_size
+            except OSError:
+                raise RuntimeError(f"Imagem não encontrada:\n{path}") from None
+            if size > MAX_ELEMENT_IMAGE_BYTES:
+                raise RuntimeError(f"A imagem excede o limite de 20 MB:\n{path}")
+        if kind == "web":
+            if not element["url"]:
+                raise RuntimeError(f"Informe o endereço do elemento \"{element['name']}\".")
+            element = dict(element, script=web_element_script(element))
+        ready.append(element)
+    if sum(element["type"] == "web" for element in ready) > MAX_WEB_ELEMENTS:
+        raise RuntimeError(f"No máximo {MAX_WEB_ELEMENTS} elementos web são suportados.")
+    return ready
+
+
+def resolve_transitions(config):
+    """(effects, random) of a project.
+
+    Projects before 2.1 chose one effect in a separate selector; that
+    selector now means "only this effect"."""
+    transition = config.get("transition", "random")
+    effects = config.get("transition_effects")
+    if not isinstance(effects, list):
+        effects = list(TRANSITION_EFFECTS)
+    effects = [effect for effect in effects if effect in TRANSITION_EFFECTS]
+    random_order = bool(config.get("transition_random", False))
+    if transition in TRANSITION_EFFECTS and not random_order:
+        effects = [transition]
+    elif transition == "random":
+        random_order = True
+    return effects or ["fade"], random_order
+
+
 def build_screensaver(
     config,
     destination,
@@ -413,9 +614,8 @@ def build_screensaver(
         raise RuntimeError(str(exc)) from None
 
     general = sanitize_general(config)
-    effects = config.get("transition_effects")
-    if effects is not None and not isinstance(effects, list):
-        effects = None
+    effects, random_order = resolve_transitions(config)
+    elements = validate_elements(normalize_elements(config))
 
     return build_native_screensaver(
         image_paths=None,
@@ -427,16 +627,13 @@ def build_screensaver(
         transition_seconds=clamp_number(
             config.get("transition_seconds", 1.5), *TRANSITION_SECONDS_RANGE, 1.5, float
         ),
-        transition=config.get("transition", "random"),
+        transition="random" if random_order else "sequence",
         fit=config.get("image_fit", "cover"),
         transition_effects=effects,
-        transition_random=bool(config.get("transition_random", False)),
+        transition_random=random_order,
         background_color=sanitize_color(config.get("background_color"), "#000000"),
         image_order=config.get("image_order", "forward"),
         general=general,
         version=general["version"],
-        text_layers=[
-            layer for layer in normalize_text_layers(config)
-            if layer["enabled"] and layer["text"]
-        ],
+        elements=elements,
     )

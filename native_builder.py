@@ -59,6 +59,7 @@ RESOURCE_TEXT_LAYERS = 903
 RESOURCE_MEDIA_INFO = 904
 RESOURCE_BEHAVIOR = 905
 RESOURCE_INFO = 906
+RESOURCE_ELEMENTS = 907
 
 RT_STRING = 6
 RT_VERSION = 16
@@ -197,6 +198,8 @@ def build_text_config(
         "bottom_left": 4,
         "bottom_center": 5,
         "bottom_right": 6,
+        "center_left": 7,
+        "center_right": 8,
     }
 
     return struct.pack(
@@ -423,6 +426,79 @@ def build_version_info(general, version):
     )
 
 
+# "OSEL" em little endian: elementos sobre a apresentação.
+ELEMENTS_MAGIC = 0x4C45534F
+ELEMENTS_VERSION = 1
+ELEMENT_TYPES = {"text": 0, "image": 1, "web": 2}
+MOTION_MODES = {"fixed": 0, "corners": 1, "float": 2}
+POSITION_CODES = {
+    "top_left": 0, "top_center": 1, "top_right": 2, "center": 3,
+    "bottom_left": 4, "bottom_center": 5, "bottom_right": 6,
+    "center_left": 7, "center_right": 8,
+}
+
+
+def element_payload(element):
+    kind = element["type"]
+    if kind == "text":
+        margin = element["margin"]
+        shadow = element["shadow"]
+        config = build_text_config(
+            enabled=True,
+            font_size=element["size"],
+            color=element["color"],
+            position=element["position"],
+            margin_top=margin["top"],
+            margin_right=margin["right"],
+            margin_bottom=margin["bottom"],
+            margin_left=margin["left"],
+            shadow_enabled=shadow["enabled"],
+            shadow_color=shadow["color"],
+            shadow_offset_x=shadow["offset_x"],
+            shadow_offset_y=shadow["offset_y"],
+            shadow_opacity=shadow["opacity"],
+        )
+        return config + element["text"][:MAX_TEXT_CHARS].encode("utf-16-le")
+    if kind == "image":
+        return Path(element["path"]).read_bytes()
+    url = element["url"].encode("utf-16-le")
+    return (
+        struct.pack("<I", len(url) // 2) + url
+        + element.get("script", "").encode("utf-16-le")
+    )
+
+
+def build_elements(elements):
+    """Pack RESOURCE_ELEMENTS: <3I magic, version, count>, then for each
+    element a 64-byte header (<16I) followed by its payload."""
+    elements = list(elements)[:MAX_TEXT_LAYERS]
+    data = bytearray(struct.pack("<3I", ELEMENTS_MAGIC, ELEMENTS_VERSION, len(elements)))
+    for element in elements:
+        payload = element_payload(element)
+        margin = element["margin"]
+        web = element["type"] == "web"
+        data += struct.pack(
+            "<16I",
+            ELEMENT_TYPES[element["type"]],
+            POSITION_CODES[element["position"]],
+            int(margin["top"]),
+            int(margin["right"]),
+            int(margin["bottom"]),
+            int(margin["left"]),
+            MOTION_MODES[element["motion"]],
+            int(element["speed"]),
+            int(element["interval_seconds"]) * 1000,
+            round(int(element["opacity"]) * 255 / 100),
+            int(element.get("width", 0)),
+            int(element.get("height", 0)) if web else 0,
+            int(element.get("zoom", 100)) if web else 100,
+            int(element.get("refresh_minutes", 0)) * 60 if web else 0,
+            1 if web and element.get("transparent") else 0,
+            len(payload),
+        ) + payload
+    return bytes(data)
+
+
 def raise_last_error(operation):
     error = ctypes.get_last_error()
 
@@ -588,6 +664,7 @@ def build_config(
         "glitch": 9,
         "blinds": 10,
         "random": 11,
+        "sequence": 12,
     }
 
     fit_modes = {
@@ -688,6 +765,7 @@ def build_native_screensaver(
     media=None,
     general=None,
     version="1.0.0",
+    elements=None,
 ):
     """Build a .scr. `media` (list of {"type", "path"/"url", ...}) replaces
     `image_paths` and adds video and web page slides."""
@@ -822,7 +900,15 @@ def build_native_screensaver(
             )
         )
 
-    if text_layers is not None:
+    if elements is not None:
+        # Overlay elements (OpenSCR >= 2.1) replace every text resource.
+        resources.append(
+            (
+                RESOURCE_ELEMENTS,
+                build_elements(elements),
+            )
+        )
+    elif text_layers is not None:
         # Independent texts (OpenSCR >= 2.1). The legacy single-text
         # resources are not written, so the runtime never mixes both.
         resources.append(
@@ -841,6 +927,8 @@ def build_native_screensaver(
 
     if (
         text_layers is None
+        and
+        elements is None
         and
         text_enabled
         and
