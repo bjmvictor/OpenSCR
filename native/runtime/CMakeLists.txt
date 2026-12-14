@@ -10,7 +10,21 @@ add_executable(
     OpenSCRNativeRuntime
     WIN32
     src/main.cpp
+    src/video_player.cpp
+    src/web_page.cpp
     src/OpenSCRNativeRuntime.rc
+)
+
+# WebView2 SDK (headers + static loader) fetched by build_native_runtime.py.
+if(NOT WEBVIEW2_SDK_DIR)
+    message(FATAL_ERROR
+        "WEBVIEW2_SDK_DIR not set. Build with: python build_native_runtime.py")
+endif()
+
+target_include_directories(
+    OpenSCRNativeRuntime
+    PRIVATE
+    "${WEBVIEW2_SDK_DIR}/include"
 )
 
 target_compile_features(
@@ -74,4 +88,11 @@ target_link_libraries(
     user32
     gdi32
     advapi32
+    shlwapi
+    version
+    mfplat
+    mfreadwrite
+    mfuuid
+    propsys
+    "${WEBVIEW2_SDK_DIR}/x64/WebView2LoaderStatic.lib"
 )

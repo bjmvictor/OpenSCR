@@ -14,6 +14,10 @@
 #include <cwctype>
 #include <string>
 #include <vector>
+#include <memory>
+
+#include "video_player.h"
+#include "web_page.h"
 
 
 using Microsoft::WRL::ComPtr;
@@ -31,14 +35,57 @@ constexpr DWORD INPUT_DELAY_MS = 1000;
 
 constexpr int MOUSE_EXIT_THRESHOLD = 15;
 
+constexpr int RESOURCE_BEHAVIOR = 905;
+constexpr int RESOURCE_INFO = 906;
+
+// "OSBH" little endian: how the screen saver ends (OpenSCR >= 2.1).
+constexpr std::uint32_t BEHAVIOR_MAGIC = 0x4842534F;
+constexpr std::uint32_t BEHAVIOR_VERSION = 1;
+constexpr std::uint32_t BEHAVIOR_EXIT_ON_MOUSE_MOVE = 1u << 0;
+constexpr std::uint32_t BEHAVIOR_EXIT_ON_CLICK = 1u << 1;
+constexpr std::uint32_t BEHAVIOR_SHOW_CURSOR = 1u << 2;
+constexpr std::uint32_t BEHAVIOR_LOCK_ON_EXIT = 1u << 3;
+constexpr std::uint32_t KEYBOARD_ANY_KEY = 0;
+constexpr std::uint32_t KEYBOARD_SEQUENCE = 1;
+constexpr std::uint32_t KEYBOARD_IGNORE = 2;
+constexpr std::size_t MAX_EXIT_SEQUENCE = 32;
+
 constexpr int RESOURCE_CONFIG = 900;
 constexpr int RESOURCE_TEXT = 901;
 constexpr int RESOURCE_TEXT_CONFIG = 902;
+constexpr int RESOURCE_TEXT_LAYERS = 903;
+constexpr int RESOURCE_MEDIA_INFO = 904;
 constexpr int RESOURCE_IMAGE_START = 1000;
 
 constexpr std::uint32_t CONFIG_MAGIC = 0x5243534F;
 constexpr std::uint32_t CONFIG_VERSION = 3;
 constexpr float RENDER_DPI = 96.0f;
+
+// "OSTL" little endian: independent text layers (OpenSCR >= 2.1).
+constexpr std::uint32_t TEXT_LAYERS_MAGIC = 0x4C54534F;
+constexpr std::uint32_t TEXT_LAYERS_VERSION = 1;
+constexpr std::uint32_t MAX_TEXT_LAYERS = 32;
+constexpr std::uint32_t MAX_TEXT_CHARS = 20000;
+
+// "OSMD" little endian: type of every slide (image, video, web page).
+constexpr std::uint32_t MEDIA_INFO_MAGIC = 0x444D534F;
+constexpr std::uint32_t MEDIA_INFO_VERSION = 1;
+constexpr std::uint32_t MEDIA_IMAGE = 0;
+constexpr std::uint32_t MEDIA_VIDEO = 1;
+constexpr std::uint32_t MEDIA_WEB = 2;
+constexpr std::uint32_t MEDIA_FLAG_PLAY_TO_END = 1;
+constexpr std::uint32_t MAX_URL_CHARS = 2048;
+
+struct MediaRecord
+{
+    std::uint32_t type = MEDIA_IMAGE;
+    std::uint32_t flags = 0;
+    std::uint32_t refreshSeconds = 0;
+    std::uint32_t reserved = 0;
+    wchar_t extension[8]{};
+};
+
+static_assert(sizeof(MediaRecord) == 32);
 
 struct RuntimeConfig
 {
@@ -81,9 +128,29 @@ static_assert(sizeof(TextConfig) == 52);
 
 RuntimeConfig g_config{};
 
-TextConfig g_textConfig{};
+struct TextLayer
+{
+    TextConfig config{};
+    std::wstring textTemplate;
+    ComPtr<IDWriteTextFormat> format;
+    ComPtr<ID2D1SolidColorBrush> textBrush;
+    ComPtr<ID2D1SolidColorBrush> shadowBrush;
+};
 
-std::wstring g_textTemplate;
+std::vector<TextLayer> g_textLayers;
+
+struct MediaSlot
+{
+    MediaRecord record{};
+    std::unique_ptr<VideoPlayer> video;
+    std::unique_ptr<WebPageSource> web;
+    std::uint64_t frameId = 0;
+    bool visible = false;
+};
+
+std::vector<MediaSlot> g_media;
+std::vector<BYTE> g_frameBuffer;
+HINSTANCE g_instance = nullptr;
 
 ComPtr<ID2D1Factory>
     g_d2dFactory;
@@ -97,14 +164,6 @@ ComPtr<IWICImagingFactory>
 ComPtr<IDWriteFactory>
     g_writeFactory;
 
-ComPtr<IDWriteTextFormat>
-    g_textFormat;
-
-ComPtr<ID2D1SolidColorBrush>
-    g_textBrush;
-
-ComPtr<ID2D1SolidColorBrush>
-    g_shadowBrush;
 
 std::vector<
     ComPtr<ID2D1Bitmap>
@@ -139,6 +198,27 @@ ULONGLONG g_startedAt = 0;
 
 bool g_inputEnabled = false;
 
+struct BehaviorConfig
+{
+    std::uint32_t magic = BEHAVIOR_MAGIC;
+    std::uint32_t version = BEHAVIOR_VERSION;
+    std::uint32_t flags = BEHAVIOR_EXIT_ON_MOUSE_MOVE | BEHAVIOR_EXIT_ON_CLICK;
+    std::uint32_t keyboardMode = KEYBOARD_ANY_KEY;
+    std::uint32_t mouseThreshold = MOUSE_EXIT_THRESHOLD;
+    std::uint32_t inputDelayMs = INPUT_DELAY_MS;
+    std::uint32_t sequenceLength = 0;
+    std::uint32_t reserved = 0;
+    wchar_t sequence[MAX_EXIT_SEQUENCE]{};
+};
+
+static_assert(sizeof(BehaviorConfig) == 32 + MAX_EXIT_SEQUENCE * sizeof(wchar_t));
+
+// Defaults reproduce OpenSCR <= 2.0: mouse movement, clicks and any key
+// end the screen saver.
+BehaviorConfig g_behavior{};
+std::wstring g_exitSequence;
+std::wstring g_typed;
+
 
 int g_virtualX = 0;
 int g_virtualY = 0;
@@ -169,8 +249,15 @@ HRESULT LoadBitmapFromResource(
     ComPtr<ID2D1Bitmap>&
 );
 
+HRESULT LoadBitmapFromMemory(
+    const BYTE*,
+    DWORD,
+    ComPtr<ID2D1Bitmap>&
+);
+
 
 void LoadAllBitmaps();
+std::size_t ImageIndexForMonitor(std::size_t, std::size_t);
 
 
 void Render(
@@ -191,6 +278,23 @@ void BuildImageOrder()
         g_imageOrder.end(),
         0
     );
+
+    // Skip still images that could not be decoded (video and web slides are
+    // filled later, so they always stay in the sequence).
+    std::vector<std::size_t> playable;
+    for (std::size_t index : g_imageOrder)
+    {
+        const bool isImage = index >= g_media.size()
+            || g_media[index].record.type == MEDIA_IMAGE;
+        if (!isImage || g_bitmaps[index])
+        {
+            playable.push_back(index);
+        }
+    }
+    if (!playable.empty())
+    {
+        g_imageOrder.swap(playable);
+    }
 
 
     // Reverse
@@ -365,6 +469,105 @@ bool GetResourceData(
 // Config resource
 // ============================================================
 
+void LoadBehaviorConfig()
+{
+    const BYTE* data = nullptr;
+    DWORD size = 0;
+    if (!GetResourceData(RESOURCE_BEHAVIOR, data, size) || size < sizeof(BehaviorConfig))
+    {
+        return;
+    }
+    BehaviorConfig embedded{};
+    CopyMemory(&embedded, data, sizeof(embedded));
+    if (embedded.magic != BEHAVIOR_MAGIC || embedded.version != BEHAVIOR_VERSION)
+    {
+        return;
+    }
+
+    embedded.mouseThreshold = std::clamp(embedded.mouseThreshold, 3u, 2000u);
+    embedded.inputDelayMs = std::min(embedded.inputDelayMs, 30000u);
+    embedded.sequenceLength = std::min<std::uint32_t>(
+        embedded.sequenceLength, static_cast<std::uint32_t>(MAX_EXIT_SEQUENCE));
+    if (embedded.keyboardMode > KEYBOARD_IGNORE)
+    {
+        embedded.keyboardMode = KEYBOARD_ANY_KEY;
+    }
+
+    std::wstring sequence(embedded.sequence, embedded.sequenceLength);
+    for (wchar_t& character : sequence)
+    {
+        character = static_cast<wchar_t>(std::towlower(character));
+    }
+    if (embedded.keyboardMode == KEYBOARD_SEQUENCE && sequence.empty())
+    {
+        embedded.keyboardMode = KEYBOARD_ANY_KEY;
+    }
+
+    // Never build a screen saver that cannot be closed by any input.
+    const bool anyExit = (embedded.flags & (BEHAVIOR_EXIT_ON_MOUSE_MOVE | BEHAVIOR_EXIT_ON_CLICK))
+        || embedded.keyboardMode != KEYBOARD_IGNORE;
+    if (!anyExit)
+    {
+        embedded.keyboardMode = KEYBOARD_ANY_KEY;
+    }
+
+    g_behavior = embedded;
+    g_exitSequence = sequence;
+}
+
+
+void ExitScreenSaver(HWND hwnd)
+{
+    if (g_behavior.flags & BEHAVIOR_LOCK_ON_EXIT)
+    {
+        LockWorkStation();
+    }
+    DestroyWindow(hwnd);
+}
+
+
+// Name, author and description written by the editor (shown by /c).
+std::wstring LoadInfoText()
+{
+    const BYTE* data = nullptr;
+    DWORD size = 0;
+    if (!GetResourceData(RESOURCE_INFO, data, size) || size % sizeof(wchar_t) != 0)
+    {
+        return {};
+    }
+    const std::size_t chars = std::min<std::size_t>(size / sizeof(wchar_t), 4096);
+    const wchar_t* text = reinterpret_cast<const wchar_t*>(data);
+    std::wstring parts[3];
+    std::size_t part = 0;
+    for (std::size_t index = 0; index < chars && part < 3; ++index)
+    {
+        if (text[index] == L'\0')
+        {
+            ++part;
+        }
+        else
+        {
+            parts[part] += text[index];
+        }
+    }
+
+    std::wstring result;
+    if (!parts[0].empty())
+    {
+        result += parts[0] + L"\n";
+    }
+    if (!parts[1].empty())
+    {
+        result += parts[1] + L"\n";
+    }
+    if (!parts[2].empty())
+    {
+        result += L"\n" + parts[2] + L"\n";
+    }
+    return result;
+}
+
+
 void LoadRuntimeConfig()
 {
     const BYTE* data = nullptr;
@@ -473,150 +676,278 @@ void LoadRuntimeConfig()
 // Text resources
 // ============================================================
 
+// ============================================================
+// Media (images, videos and web pages)
+// ============================================================
+
+void LoadMediaInfo()
+{
+    g_media.clear();
+    g_media.resize(g_config.imageCount);
+
+    const BYTE* data = nullptr;
+    DWORD size = 0;
+    if (!GetResourceData(RESOURCE_MEDIA_INFO, data, size) || size < 12)
+    {
+        return;  // Older screen savers: every slide is an image.
+    }
+
+    std::uint32_t header[3]{};
+    CopyMemory(header, data, sizeof(header));
+    if (header[0] != MEDIA_INFO_MAGIC || header[1] != MEDIA_INFO_VERSION)
+    {
+        return;
+    }
+
+    const std::size_t available = (size - sizeof(header)) / sizeof(MediaRecord);
+    const std::size_t count = std::min<std::size_t>(
+        {static_cast<std::size_t>(header[2]), available, g_media.size()});
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        MediaRecord record{};
+        CopyMemory(&record, data + sizeof(header) + index * sizeof(MediaRecord),
+                   sizeof(MediaRecord));
+        if (record.type > MEDIA_WEB)
+        {
+            record.type = MEDIA_IMAGE;
+        }
+        record.extension[7] = L'\0';
+        record.refreshSeconds = std::min(record.refreshSeconds, 7u * 24u * 3600u);
+        g_media[index].record = record;
+    }
+}
+
+
+std::wstring ReadUrlResource(int resourceId)
+{
+    const BYTE* data = nullptr;
+    DWORD size = 0;
+    if (!GetResourceData(resourceId, data, size) || size % sizeof(wchar_t) != 0)
+    {
+        return {};
+    }
+    const std::size_t chars = std::min<std::size_t>(size / sizeof(wchar_t), MAX_URL_CHARS);
+    std::wstring url(reinterpret_cast<const wchar_t*>(data), chars);
+    const std::size_t end = url.find(L'\0');
+    if (end != std::wstring::npos)
+    {
+        url.resize(end);
+    }
+    const bool web = _wcsnicmp(url.c_str(), L"https://", 8) == 0
+        || _wcsnicmp(url.c_str(), L"http://", 7) == 0;
+    return web ? url : std::wstring{};
+}
+
+
+// Starts video decoders and web pages. Needs COM (STA) and the main window.
+void StartMediaSources(HWND hwnd)
+{
+    UINT pageWidth = 1920;
+    UINT pageHeight = 1080;
+    LONG largestArea = 0;
+    for (const RECT& monitor : g_monitors)
+    {
+        const LONG width = monitor.right - monitor.left;
+        const LONG height = monitor.bottom - monitor.top;
+        if (width * height > largestArea)
+        {
+            largestArea = width * height;
+            pageWidth = static_cast<UINT>(width);
+            pageHeight = static_cast<UINT>(height);
+        }
+    }
+
+    for (std::size_t index = 0; index < g_media.size(); ++index)
+    {
+        MediaSlot& slot = g_media[index];
+        const int resourceId = RESOURCE_IMAGE_START + static_cast<int>(index);
+        if (slot.record.type == MEDIA_VIDEO)
+        {
+            const BYTE* data = nullptr;
+            DWORD size = 0;
+            if (GetResourceData(resourceId, data, size))
+            {
+                auto player = std::make_unique<VideoPlayer>();
+                if (player->Open(data, size, slot.record.extension))
+                {
+                    slot.video = std::move(player);
+                }
+            }
+        }
+        else if (slot.record.type == MEDIA_WEB)
+        {
+            const std::wstring url = ReadUrlResource(resourceId);
+            if (!url.empty())
+            {
+                slot.web = std::make_unique<WebPageSource>(
+                    url, pageWidth, pageHeight, slot.record.refreshSeconds);
+                slot.web->Start(g_instance, hwnd);
+            }
+        }
+    }
+}
+
+
+void StopMediaSources()
+{
+    for (MediaSlot& slot : g_media)
+    {
+        slot.video.reset();  // joins the decoder thread
+        if (slot.web)
+        {
+            slot.web->Close();
+            slot.web.reset();
+        }
+    }
+    WebPageSource::ReleaseEnvironment();
+}
+
+
+bool IsDynamicSlide(std::size_t index)
+{
+    return index < g_media.size()
+        && (g_media[index].video || g_media[index].web);
+}
+
+
+// How long a slide stays on screen before the next transition starts.
+ULONGLONG SlideDisplayMs(std::size_t index)
+{
+    if (index < g_media.size())
+    {
+        const MediaSlot& slot = g_media[index];
+        if (slot.video
+            && (slot.record.flags & MEDIA_FLAG_PLAY_TO_END)
+            && slot.video->DurationMs() > 0)
+        {
+            // The video already started during the incoming transition.
+            const ULONGLONG duration = slot.video->DurationMs();
+            const ULONGLONG remaining = duration > g_config.transitionMs
+                ? duration - g_config.transitionMs
+                : 0;
+            return std::clamp<ULONGLONG>(remaining, 500, 3600000);
+        }
+    }
+    return g_config.displayMs;
+}
+
+
+void ClampTextConfig(TextConfig& config)
+{
+    config.fontSize = std::clamp(config.fontSize, 8u, 300u);
+    config.position = std::clamp(config.position, 0u, 6u);
+    config.marginTop = std::clamp(config.marginTop, 0u, 500u);
+    config.marginRight = std::clamp(config.marginRight, 0u, 500u);
+    config.marginBottom = std::clamp(config.marginBottom, 0u, 500u);
+    config.marginLeft = std::clamp(config.marginLeft, 0u, 500u);
+    config.shadowEnabled = config.shadowEnabled ? 1u : 0u;
+    config.shadowOpacity = std::clamp(config.shadowOpacity, 0u, 255u);
+    config.shadowOffsetX = std::clamp(config.shadowOffsetX, -100, 100);
+    config.shadowOffsetY = std::clamp(config.shadowOffsetY, -100, 100);
+}
+
+
+// Layout of RESOURCE_TEXT_LAYERS (all little endian):
+//   u32 magic, u32 version, u32 count
+//   count x { TextConfig (52 bytes), u32 byteLength, UTF-16LE text }
+// Every read is bounds-checked against the resource size.
+bool LoadTextLayersResource()
+{
+    const BYTE* data = nullptr;
+    DWORD size = 0;
+
+    if (!GetResourceData(RESOURCE_TEXT_LAYERS, data, size))
+    {
+        return false;
+    }
+
+    std::size_t offset = 0;
+    auto read = [&](void* target, std::size_t length) -> bool
+    {
+        if (length > size || offset > size - length)
+        {
+            return false;
+        }
+        CopyMemory(target, data + offset, length);
+        offset += length;
+        return true;
+    };
+
+    std::uint32_t header[3]{};
+    if (!read(header, sizeof(header))
+        || header[0] != TEXT_LAYERS_MAGIC
+        || header[1] != TEXT_LAYERS_VERSION)
+    {
+        return false;
+    }
+
+    const std::uint32_t count = std::min(header[2], MAX_TEXT_LAYERS);
+    for (std::uint32_t index = 0; index < count; ++index)
+    {
+        TextLayer layer;
+        std::uint32_t byteLength = 0;
+        if (!read(&layer.config, sizeof(TextConfig)) || !read(&byteLength, sizeof(byteLength)))
+        {
+            break;
+        }
+        if (byteLength % sizeof(wchar_t) != 0
+            || byteLength / sizeof(wchar_t) > MAX_TEXT_CHARS)
+        {
+            break;
+        }
+        layer.textTemplate.resize(byteLength / sizeof(wchar_t));
+        if (byteLength > 0 && !read(layer.textTemplate.data(), byteLength))
+        {
+            break;
+        }
+        ClampTextConfig(layer.config);
+        if (layer.config.enabled && !layer.textTemplate.empty())
+        {
+            g_textLayers.push_back(std::move(layer));
+        }
+    }
+    return true;
+}
+
+
 void LoadTextResources()
 {
-    // --------------------------------------------------------
-    // Text config
-    // --------------------------------------------------------
+    if (LoadTextLayersResource())
+    {
+        return;
+    }
 
+    // Legacy single text (screen savers built before text layers existed).
+    TextLayer layer;
     const BYTE* configData = nullptr;
-
     DWORD configSize = 0;
 
-
-    if (
-        GetResourceData(
-            RESOURCE_TEXT_CONFIG,
-            configData,
-            configSize
-        )
-        &&
-        configSize
-            >=
-            sizeof(TextConfig)
-    )
+    if (!GetResourceData(RESOURCE_TEXT_CONFIG, configData, configSize)
+        || configSize < sizeof(TextConfig))
     {
-        CopyMemory(
-            &g_textConfig,
-            configData,
-            sizeof(TextConfig)
-        );
-
-
-        g_textConfig.fontSize =
-            std::clamp(
-                g_textConfig.fontSize,
-                8u,
-                300u
-            );
-
-
-        g_textConfig.position =
-            std::clamp(
-                g_textConfig.position,
-                0u,
-                6u
-            );
-
-
-        g_textConfig.marginTop =
-            std::clamp(
-                g_textConfig.marginTop,
-                0u,
-                500u
-            );
-
-        g_textConfig.marginRight =
-            std::clamp(g_textConfig.marginRight, 0u, 500u);
-
-        g_textConfig.marginBottom =
-            std::clamp(g_textConfig.marginBottom, 0u, 500u);
-
-        g_textConfig.marginLeft =
-            std::clamp(g_textConfig.marginLeft, 0u, 500u);
-
-        g_textConfig.shadowEnabled =
-            g_textConfig.shadowEnabled
-            ?
-            1u
-            :
-            0u;
-
-
-        g_textConfig.shadowOpacity =
-            std::clamp(
-                g_textConfig.shadowOpacity,
-                0u,
-                255u
-            );
-
-
-        g_textConfig.shadowOffsetX =
-            std::clamp(
-                g_textConfig.shadowOffsetX,
-                -100,
-                100
-            );
-
-
-        g_textConfig.shadowOffsetY =
-            std::clamp(
-                g_textConfig.shadowOffsetY,
-                -100,
-                100
-            );
+        return;
     }
-
-
-    // --------------------------------------------------------
-    // Text UTF-16
-    // --------------------------------------------------------
+    CopyMemory(&layer.config, configData, sizeof(TextConfig));
+    ClampTextConfig(layer.config);
 
     const BYTE* textData = nullptr;
-
     DWORD textSize = 0;
-
-
-    if (
-        !GetResourceData(
-            RESOURCE_TEXT,
-            textData,
-            textSize
-        )
-    )
+    if (!GetResourceData(RESOURCE_TEXT, textData, textSize)
+        || textSize == 0
+        || textSize % sizeof(wchar_t) != 0)
     {
         return;
     }
 
+    const std::size_t charCount = std::min<std::size_t>(
+        textSize / sizeof(wchar_t), MAX_TEXT_CHARS);
+    layer.textTemplate.resize(charCount);
+    CopyMemory(layer.textTemplate.data(), textData, charCount * sizeof(wchar_t));
 
-    if (
-        textSize == 0
-        ||
-        textSize % sizeof(wchar_t)
-            !=
-            0
-    )
+    if (layer.config.enabled)
     {
-        return;
+        g_textLayers.push_back(std::move(layer));
     }
-
-
-    const std::size_t charCount =
-        textSize
-        /
-        sizeof(wchar_t);
-
-
-    g_textTemplate.resize(
-        charCount
-    );
-
-
-    CopyMemory(
-        g_textTemplate.data(),
-        textData,
-        textSize
-    );
 }
 
 // ============================================================
@@ -1015,155 +1346,73 @@ D2D1_COLOR_F ColorFromArgb(
 
 HRESULT CreateTextResources()
 {
-    if (
-        !g_textConfig.enabled
-        ||
-        g_textTemplate.empty()
-    )
+    if (g_textLayers.empty())
     {
         return S_OK;
     }
 
-
     HRESULT hr = S_OK;
-
-
-    // --------------------------------------------------------
-    // DirectWrite factory
-    // --------------------------------------------------------
 
     if (!g_writeFactory)
     {
-        hr =
-            DWriteCreateFactory(
-                DWRITE_FACTORY_TYPE_SHARED,
-
-                __uuidof(
-                    IDWriteFactory
-                ),
-
-                reinterpret_cast<IUnknown**>(
-                    g_writeFactory
-                        .GetAddressOf()
-                )
-            );
-
-
+        hr = DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(g_writeFactory.GetAddressOf())
+        );
         if (FAILED(hr))
         {
             return hr;
         }
     }
 
-
-    // --------------------------------------------------------
-    // Font
-    // --------------------------------------------------------
-
-    if (!g_textFormat)
+    for (TextLayer& layer : g_textLayers)
     {
-        hr =
-            g_writeFactory
-            ->CreateTextFormat(
-
+        if (!layer.format)
+        {
+            hr = g_writeFactory->CreateTextFormat(
                 L"Segoe UI",
-
                 nullptr,
-
                 DWRITE_FONT_WEIGHT_NORMAL,
-
                 DWRITE_FONT_STYLE_NORMAL,
-
                 DWRITE_FONT_STRETCH_NORMAL,
-
-                static_cast<float>(
-                    g_textConfig.fontSize
-                ),
-
-                L"pt-BR",
-
-                g_textFormat
-                    .GetAddressOf()
+                static_cast<float>(layer.config.fontSize),
+                L"",
+                layer.format.GetAddressOf()
             );
-
-
-        if (FAILED(hr))
-        {
-            return hr;
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+            layer.format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         }
 
-
-        g_textFormat
-            ->SetWordWrapping(
-                DWRITE_WORD_WRAPPING_WRAP
-            );
-    }
-
-
-    // --------------------------------------------------------
-    // Text color
-    // --------------------------------------------------------
-
-    if (!g_textBrush)
-    {
-        hr =
-            g_renderTarget
-            ->CreateSolidColorBrush(
-
-                ColorFromArgb(
-                    g_textConfig.color
-                ),
-
-                g_textBrush
-                    .GetAddressOf()
-            );
-
-
-        if (FAILED(hr))
+        if (!layer.textBrush)
         {
-            return hr;
-        }
-    }
-
-
-    // --------------------------------------------------------
-    // Shadow
-    // --------------------------------------------------------
-
-    if (
-        g_textConfig.shadowEnabled
-        &&
-        !g_shadowBrush
-    )
-    {
-        D2D1_COLOR_F shadowColor =
-            ColorFromArgb(
-                g_textConfig.shadowColor
+            hr = g_renderTarget->CreateSolidColorBrush(
+                ColorFromArgb(layer.config.color),
+                layer.textBrush.GetAddressOf()
             );
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+        }
 
-
-        shadowColor.a *=
-            static_cast<float>(
-                g_textConfig.shadowOpacity
-            )
-            /
-            255.0f;
-
-
-        hr =
-            g_renderTarget
-            ->CreateSolidColorBrush(
+        if (layer.config.shadowEnabled && !layer.shadowBrush)
+        {
+            D2D1_COLOR_F shadowColor = ColorFromArgb(layer.config.shadowColor);
+            shadowColor.a *= static_cast<float>(layer.config.shadowOpacity) / 255.0f;
+            hr = g_renderTarget->CreateSolidColorBrush(
                 shadowColor,
-                g_shadowBrush.GetAddressOf()
+                layer.shadowBrush.GetAddressOf()
             );
-
-
-        if (FAILED(hr))
-        {
-            return hr;
+            if (FAILED(hr))
+            {
+                return hr;
+            }
         }
     }
-
 
     return S_OK;
 }
@@ -1418,6 +1667,20 @@ HRESULT LoadBitmapFromResource(
         return E_FAIL;
     }
 
+    return LoadBitmapFromMemory(data, size, bitmap);
+}
+
+
+HRESULT LoadBitmapFromMemory(
+    const BYTE* data,
+    DWORD size,
+    ComPtr<ID2D1Bitmap>& bitmap
+)
+{
+    if (!data || size == 0 || !g_wicFactory || !g_renderTarget)
+    {
+        return E_FAIL;
+    }
 
     ComPtr<IWICStream> stream;
 
@@ -1552,112 +1815,38 @@ HRESULT LoadBitmapFromResource(
 // Text rendering
 // ============================================================
 
-void ConfigureTextAlignment()
+void ConfigureTextAlignment(TextLayer& layer)
 {
-    switch (
-        g_textConfig.position
-    )
-    {
-        case 0:
-        case 4:
-        {
-            g_textFormat
-                ->SetTextAlignment(
-                    DWRITE_TEXT_ALIGNMENT_LEADING
-                );
+    const std::uint32_t position = layer.config.position;
+    DWRITE_TEXT_ALIGNMENT horizontal = DWRITE_TEXT_ALIGNMENT_TRAILING;
+    if (position == 0 || position == 4)
+        horizontal = DWRITE_TEXT_ALIGNMENT_LEADING;
+    else if (position == 1 || position == 3 || position == 5)
+        horizontal = DWRITE_TEXT_ALIGNMENT_CENTER;
 
-            break;
-        }
+    DWRITE_PARAGRAPH_ALIGNMENT vertical = DWRITE_PARAGRAPH_ALIGNMENT_FAR;
+    if (position <= 2)
+        vertical = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
+    else if (position == 3)
+        vertical = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
 
-
-        case 1:
-        case 3:
-        case 5:
-        {
-            g_textFormat
-                ->SetTextAlignment(
-                    DWRITE_TEXT_ALIGNMENT_CENTER
-                );
-
-            break;
-        }
-
-
-        case 2:
-        case 6:
-        {
-            g_textFormat
-                ->SetTextAlignment(
-                    DWRITE_TEXT_ALIGNMENT_TRAILING
-                );
-
-            break;
-        }
-
-    }
-
-
-    switch (
-        g_textConfig.position
-    )
-    {
-        case 0:
-        case 1:
-        case 2:
-        {
-            g_textFormat
-                ->SetParagraphAlignment(
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-                );
-
-            break;
-        }
-
-
-        case 3:
-        {
-            g_textFormat
-                ->SetParagraphAlignment(
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                );
-
-            break;
-        }
-
-
-        case 4:
-        case 5:
-        case 6:
-        {
-            g_textFormat
-                ->SetParagraphAlignment(
-                    DWRITE_PARAGRAPH_ALIGNMENT_FAR
-                );
-
-            break;
-        }
-    }
+    layer.format->SetTextAlignment(horizontal);
+    layer.format->SetParagraphAlignment(vertical);
 }
 
 
 void DrawTextInMonitor(
-    const RECT& monitor
+    const RECT& monitor,
+    TextLayer& layer
 )
 {
+    const TextConfig& config = layer.config;
     if (
-        !g_textConfig.enabled
-        ||
-        g_textTemplate.empty()
-        ||
-        !g_textFormat
-        ||
-        !g_textBrush
-        ||
-        (
-            g_textConfig.shadowEnabled
-            &&
-            !g_shadowBrush
-        )
+        !config.enabled
+        || layer.textTemplate.empty()
+        || !layer.format
+        || !layer.textBrush
+        || (config.shadowEnabled && !layer.shadowBrush)
     )
     {
         return;
@@ -1666,7 +1855,7 @@ void DrawTextInMonitor(
 
     const std::wstring text =
         RenderVariables(
-            g_textTemplate
+            layer.textTemplate
         );
 
 
@@ -1676,7 +1865,7 @@ void DrawTextInMonitor(
     }
 
 
-    ConfigureTextAlignment();
+    ConfigureTextAlignment(layer);
 
 
     const D2D1_RECT_F textRect =
@@ -1685,22 +1874,22 @@ void DrawTextInMonitor(
             static_cast<float>(
                 monitor.left
             )
-            + static_cast<float>(g_textConfig.marginLeft),
+            + static_cast<float>(config.marginLeft),
 
             static_cast<float>(
                 monitor.top
             )
-            + static_cast<float>(g_textConfig.marginTop),
+            + static_cast<float>(config.marginTop),
 
             static_cast<float>(
                 monitor.right
             )
-            - static_cast<float>(g_textConfig.marginRight),
+            - static_cast<float>(config.marginRight),
 
             static_cast<float>(
                 monitor.bottom
             )
-            - static_cast<float>(g_textConfig.marginBottom)
+            - static_cast<float>(config.marginBottom)
         );
 
 
@@ -1718,7 +1907,7 @@ void DrawTextInMonitor(
         std::vector<FormatRange> ranges;
         bool bold = false;
         bool italic = false;
-        float size = static_cast<float>(g_textConfig.fontSize);
+        float size = static_cast<float>(config.fontSize);
         std::size_t rangeStart = 0;
         bool rangeBold = bold;
         bool rangeItalic = italic;
@@ -1765,10 +1954,19 @@ void DrawTextInMonitor(
                     else if (tag == L"[/i]") italic = false;
                     else if (tag.rfind(L"[size=", 0) == 0 && tag.back() == L']')
                     {
-                        try { size = std::stof(tag.substr(6, tag.size() - 7)); }
+                        try
+                        {
+                            const float parsed = std::stof(tag.substr(6, tag.size() - 7));
+                            // Reject NaN/inf and bound the size like fontSize,
+                            // so a crafted tag cannot request a huge GDI font.
+                            if (std::isfinite(parsed))
+                                size = std::clamp(parsed, 8.0f, 300.0f);
+                            else
+                                recognized = false;
+                        }
                         catch (...) { recognized = false; }
                     }
-                    else if (tag == L"[/size]") size = static_cast<float>(g_textConfig.fontSize);
+                    else if (tag == L"[/size]") size = static_cast<float>(config.fontSize);
                     else recognized = false;
                     if (recognized)
                     {
@@ -1787,7 +1985,7 @@ void DrawTextInMonitor(
         const float width = textRect.right - textRect.left;
         const float height = textRect.bottom - textRect.top;
         if (FAILED(g_writeFactory->CreateTextLayout(
-            plain.c_str(), static_cast<UINT32>(plain.size()), g_textFormat.Get(),
+            plain.c_str(), static_cast<UINT32>(plain.size()), layer.format.Get(),
             width, height, layout.GetAddressOf())) )
         {
             return;
@@ -1818,15 +2016,15 @@ void DrawTextInMonitor(
         );
     };
 
-    if (g_textConfig.shadowEnabled && g_shadowBrush)
+    if (config.shadowEnabled && layer.shadowBrush)
     {
         drawText(
-            g_shadowBrush.Get(),
-            static_cast<float>(g_textConfig.shadowOffsetX),
-            static_cast<float>(g_textConfig.shadowOffsetY)
+            layer.shadowBrush.Get(),
+            static_cast<float>(config.shadowOffsetX),
+            static_cast<float>(config.shadowOffsetY)
         );
     }
-    drawText(g_textBrush.Get(), 0.0f, 0.0f);
+    drawText(layer.textBrush.Get(), 0.0f, 0.0f);
 }
 
 
@@ -1836,44 +2034,25 @@ void DrawTextInMonitor(
 
 void LoadAllBitmaps()
 {
-    g_bitmaps.clear();
+    // One entry per slide, so indices always match the media table. Video
+    // and web slides start empty and are filled by UpdateMediaFrames.
+    g_bitmaps.assign(g_config.imageCount, nullptr);
 
-
-    for (
-        std::uint32_t index = 0;
-        index < g_config.imageCount;
-        ++index
-    )
+    for (std::uint32_t index = 0; index < g_config.imageCount; ++index)
     {
-        ComPtr<ID2D1Bitmap>
-            bitmap;
-
-
-        const int resourceId =
-            RESOURCE_IMAGE_START
-            +
-            static_cast<int>(
-                index
-            );
-
-
-        const HRESULT hr =
-            LoadBitmapFromResource(
-                resourceId,
-                bitmap
-            );
-
-
-        if (
-            SUCCEEDED(hr)
-            &&
-            bitmap
-        )
+        MediaSlot* slot = index < g_media.size() ? &g_media[index] : nullptr;
+        if (slot && slot->record.type != MEDIA_IMAGE)
         {
-            g_bitmaps.push_back(
-                bitmap
-            );
+            // Created on demand by UpdateMediaFrames (the decoders start
+            // after the window, and device loss recreates everything).
+            slot->frameId = 0;
+            continue;
         }
+
+        LoadBitmapFromResource(
+            RESOURCE_IMAGE_START + static_cast<int>(index),
+            g_bitmaps[index]
+        );
     }
 
 
@@ -1886,6 +2065,103 @@ void LoadAllBitmaps()
         state.slideStartedAt = now;
     }
 }
+
+
+// Plays/pauses videos and web pages according to what is on screen and
+// copies their newest frames into the slide bitmaps. Returns true while a
+// dynamic slide is visible (the window must keep repainting).
+bool UpdateMediaFrames()
+{
+    if (g_media.empty())
+    {
+        return false;
+    }
+
+    std::vector<bool> visible(g_media.size(), false);
+    for (std::size_t monitor = 0; monitor < g_monitorStates.size(); ++monitor)
+    {
+        const std::size_t current = ImageIndexForMonitor(monitor, 0);
+        if (current < visible.size())
+        {
+            visible[current] = true;
+        }
+        if (g_monitorStates[monitor].transitioning)
+        {
+            const std::size_t next = ImageIndexForMonitor(monitor, 1);
+            if (next < visible.size())
+            {
+                visible[next] = true;
+            }
+        }
+    }
+
+    bool anyDynamic = false;
+    for (std::size_t index = 0; index < g_media.size(); ++index)
+    {
+        MediaSlot& slot = g_media[index];
+        const bool nowVisible = visible[index];
+
+        if (slot.video)
+        {
+            if (nowVisible && !slot.visible)
+            {
+                slot.video->Play(true);  // every appearance starts at 0:00
+            }
+            else if (!nowVisible && slot.visible)
+            {
+                slot.video->Pause();
+            }
+            UINT width = 0;
+            UINT height = 0;
+            if (nowVisible && g_renderTarget && index < g_bitmaps.size()
+                && slot.video->TakeFrame(g_frameBuffer, width, height, slot.frameId))
+            {
+                ComPtr<ID2D1Bitmap>& bitmap = g_bitmaps[index];
+                if (bitmap)
+                {
+                    const D2D1_SIZE_U size = bitmap->GetPixelSize();
+                    if (size.width != width || size.height != height)
+                    {
+                        bitmap.Reset();
+                    }
+                }
+                if (!bitmap)
+                {
+                    const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+                    g_renderTarget->CreateBitmap(
+                        D2D1::SizeU(width, height), properties, bitmap.GetAddressOf());
+                }
+                if (bitmap)
+                {
+                    bitmap->CopyFromMemory(nullptr, g_frameBuffer.data(), width * 4);
+                }
+            }
+        }
+
+        if (slot.web)
+        {
+            slot.web->SetActive(nowVisible);
+            slot.web->Tick();
+            if (g_renderTarget && index < g_bitmaps.size()
+                && slot.web->TakeCapture(g_frameBuffer, slot.frameId))
+            {
+                ComPtr<ID2D1Bitmap> capture;
+                if (SUCCEEDED(LoadBitmapFromMemory(
+                        g_frameBuffer.data(), static_cast<DWORD>(g_frameBuffer.size()),
+                        capture)))
+                {
+                    g_bitmaps[index] = capture;
+                }
+            }
+        }
+
+        slot.visible = nowVisible;
+        anyDynamic = anyDynamic || (nowVisible && IsDynamicSlide(index));
+    }
+    return anyDynamic;
+}
+
 
 std::size_t ImageIndexForMonitor(
     std::size_t monitorIndex,
@@ -2667,15 +2943,14 @@ void Render(
                     );
 
 
-                DrawBitmapInMonitor(
-                    g_bitmaps[
-                        imageIndex
-                    ].Get(),
-
-                    monitor,
-
-                    1.0f
-                );
+                if (imageIndex < g_bitmaps.size())
+                {
+                    DrawBitmapInMonitor(
+                        g_bitmaps[imageIndex].Get(),
+                        monitor,
+                        1.0f
+                    );
+                }
             }
 
             else
@@ -2694,21 +2969,11 @@ void Render(
     // Text overlays
     // ========================================================
 
-    if (
-        g_textConfig.enabled
-        &&
-        !g_textTemplate.empty()
-    )
+    for (const RECT& monitor : g_monitors)
     {
-        for (
-            const RECT& monitor
-            :
-            g_monitors
-        )
+        for (TextLayer& layer : g_textLayers)
         {
-            DrawTextInMonitor(
-                monitor
-            );
+            DrawTextInMonitor(monitor, layer);
         }
     }
 
@@ -2744,18 +3009,26 @@ void UpdateSlideshow(
     HWND hwnd
 )
 {
-    if (g_bitmaps.size() <= 1 || g_monitorStates.empty())
+    const bool dynamicVisible = UpdateMediaFrames();
+
+    if (g_imageOrder.size() <= 1 || g_monitorStates.empty())
     {
+        if (dynamicVisible)
+        {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return;
     }
 
     const ULONGLONG now = GetTickCount64();
 
-    for (MonitorState& state : g_monitorStates)
+    for (std::size_t monitorIndex = 0; monitorIndex < g_monitorStates.size(); ++monitorIndex)
     {
+        MonitorState& state = g_monitorStates[monitorIndex];
         if (!state.transitioning)
         {
-            if (now - state.slideStartedAt < g_config.displayMs)
+            if (now - state.slideStartedAt
+                < SlideDisplayMs(ImageIndexForMonitor(monitorIndex, 0)))
             {
                 continue;
             }
@@ -2786,9 +3059,12 @@ void ReleaseDeviceResources()
     g_bitmaps.clear();
 
 
-    g_textBrush.Reset();
-
-    g_shadowBrush.Reset();
+    for (TextLayer& layer : g_textLayers)
+    {
+        layer.textBrush.Reset();
+        layer.shadowBrush.Reset();
+        layer.format.Reset();
+    }
 
 
     g_renderTarget.Reset();
@@ -2796,7 +3072,6 @@ void ReleaseDeviceResources()
     // Release every COM object before CoUninitialize. Leaving factories and
     // text objects to global destruction can produce an access violation on
     // older Windows versions after an otherwise normal screen-saver exit.
-    g_textFormat.Reset();
     g_writeFactory.Reset();
     g_wicFactory.Reset();
     g_d2dFactory.Reset();
@@ -2863,7 +3138,9 @@ LRESULT CALLBACK WindowProc(
         case WM_SETCURSOR:
         {
             SetCursor(
-                nullptr
+                (g_behavior.flags & BEHAVIOR_SHOW_CURSOR)
+                    ? LoadCursorW(nullptr, IDC_ARROW)
+                    : nullptr
             );
 
 
@@ -2961,7 +3238,7 @@ LRESULT CALLBACK WindowProc(
                         -
                         g_startedAt
                         >=
-                        INPUT_DELAY_MS
+                        g_behavior.inputDelayMs
                     )
                     {
                         GetCursorPos(
@@ -2977,6 +3254,11 @@ LRESULT CALLBACK WindowProc(
                     return 0;
                 }
 
+
+                if (!(g_behavior.flags & BEHAVIOR_EXIT_ON_MOUSE_MOVE))
+                {
+                    return 0;
+                }
 
                 POINT current{};
 
@@ -3008,17 +3290,16 @@ LRESULT CALLBACK WindowProc(
                     );
 
 
+                const LONG threshold =
+                    static_cast<LONG>(g_behavior.mouseThreshold);
+
                 if (
                     distanceSquared
                     >=
-                    (
-                        MOUSE_EXIT_THRESHOLD
-                        *
-                        MOUSE_EXIT_THRESHOLD
-                    )
+                    threshold * threshold
                 )
                 {
-                    DestroyWindow(
+                    ExitScreenSaver(
                         hwnd
                     );
                 }
@@ -3052,11 +3333,7 @@ LRESULT CALLBACK WindowProc(
                 TEXT_TIMER_ID
             )
             {
-                if (
-                    g_textConfig.enabled
-                    &&
-                    !g_textTemplate.empty()
-                )
+                if (!g_textLayers.empty())
                 {
                     InvalidateRect(
                         hwnd,
@@ -3077,14 +3354,35 @@ LRESULT CALLBACK WindowProc(
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
         {
-            if (g_inputEnabled)
+            // Returning 0 for system keys also blocks Alt+F4.
+            if (g_inputEnabled && g_behavior.keyboardMode == KEYBOARD_ANY_KEY)
             {
-                DestroyWindow(
+                ExitScreenSaver(
                     hwnd
                 );
+                return 0;
             }
 
+            // In sequence mode the message loop's TranslateMessage turns
+            // the key into WM_CHAR, handled below.
+            return 0;
+        }
 
+
+        case WM_CHAR:
+        {
+            if (g_inputEnabled && g_behavior.keyboardMode == KEYBOARD_SEQUENCE)
+            {
+                g_typed += static_cast<wchar_t>(std::towlower(static_cast<wint_t>(wParam)));
+                if (g_typed.size() > g_exitSequence.size())
+                {
+                    g_typed.erase(0, g_typed.size() - g_exitSequence.size());
+                }
+                if (g_typed == g_exitSequence)
+                {
+                    ExitScreenSaver(hwnd);
+                }
+            }
             return 0;
         }
 
@@ -3094,9 +3392,9 @@ LRESULT CALLBACK WindowProc(
         case WM_MBUTTONDOWN:
         case WM_XBUTTONDOWN:
         {
-            if (g_inputEnabled)
+            if (g_inputEnabled && (g_behavior.flags & BEHAVIOR_EXIT_ON_CLICK))
             {
-                DestroyWindow(
+                ExitScreenSaver(
                     hwnd
                 );
             }
@@ -3125,6 +3423,7 @@ LRESULT CALLBACK WindowProc(
             );
 
 
+            StopMediaSources();
             ReleaseDeviceResources();
 
 
@@ -3242,12 +3541,16 @@ int WINAPI wWinMain(
 
     if (configurationMode)
     {
+        const std::wstring message =
+            LoadInfoText()
+            + L"\nEste protetor de tela foi criado "
+              L"com o OpenSCR.\n\n"
+              L"Open-source Windows Screensaver Creator";
+
         MessageBoxW(
             nullptr,
 
-            L"Este protetor de tela foi criado "
-            L"com o OpenSCR.\n\n"
-            L"Open-source Windows Screensaver Creator",
+            message.c_str(),
 
             L"OpenSCR",
 
@@ -3279,7 +3582,13 @@ int WINAPI wWinMain(
     // Config
     // --------------------------------------------------------
 
+    g_instance = instance;
+
     LoadRuntimeConfig();
+
+    LoadBehaviorConfig();
+
+    LoadMediaInfo();
 
     LoadTextResources();
 
@@ -3439,6 +3748,8 @@ int WINAPI wWinMain(
     SetForegroundWindow(
         hwnd
     );
+
+    StartMediaSources(hwnd);
 
 
     // --------------------------------------------------------

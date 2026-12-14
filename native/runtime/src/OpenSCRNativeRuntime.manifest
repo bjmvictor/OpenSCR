@@ -3,7 +3,7 @@
   <assemblyIdentity
     type="win32"
     name="OpenSCR.NativeRuntime"
-    version="2.0.5.0"
+    version="2.1.0.0"
     processorArchitecture="amd64" />
   <description>OpenSCR Native Screen Saver Runtime</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
