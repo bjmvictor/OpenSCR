@@ -12,7 +12,7 @@ from pathlib import Path
 # ============================================================
 
 APP_NAME = "OpenSCR"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 
 ROOT_DIR = Path(

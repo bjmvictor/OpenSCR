@@ -50,6 +50,9 @@ Anyone can use, study, modify, and share it under the [MIT License](LICENSE).
   weekday, and month output follows the Windows regional settings.
 - Configurable position, color, margins, and shadow.
 - Multiple independent texts, each with its own position and formatting.
+- Overlay elements (texts, images and live web pages) drawn over the wallpaper,
+  fixed, changing corners or floating. Web elements can have a transparent
+  background and show only part of a page, such as a status panel.
 - Screen saver name (shown in the Windows screen saver list), author, version,
   and description.
 - Configurable exit: mouse movement and sensitivity, clicks, any key, a typed
@@ -121,7 +124,7 @@ workflow.
 
 ## License
 
-OpenSCR 2.1.0 is developed by **Benjamin Victor** and distributed under the
+OpenSCR 2.2.0 is developed by **Benjamin Victor** and distributed under the
 [MIT License](LICENSE).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
