@@ -47,9 +47,20 @@ from builder import (
     MAX_NAME_LENGTH,
     MOUSE_THRESHOLD_RANGE,
     sanitize_general,
-    MAX_TEXT_LAYERS,
-    default_text_layer,
-    normalize_text_layers,
+    ELEMENT_SIZE_RANGE,
+    MAX_CSS_SELECTOR,
+    MAX_CUSTOM_CSS,
+    MAX_ELEMENT_IMAGE_BYTES,
+    MAX_ELEMENTS,
+    MAX_WEB_ELEMENTS,
+    MOTION_INTERVAL_RANGE,
+    MOTION_SPEED_RANGE,
+    WEB_ELEMENT_SIZE_RANGE,
+    WEB_ZOOM_RANGE,
+    default_element,
+    normalize_elements,
+    resolve_transitions,
+    sanitize_selector,
     sanitize_color,
     sanitize_markup,
 )
@@ -84,7 +95,7 @@ from openscr_variables import (
 from ui_icons import svg_icon
 from ui_widgets import ImageDropList, LayoutPreview, TransitionPreview
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 PROJECT_URL = "https://github.com/bjmvictor/OpenSCR"
 MEDIA_PAGE = 1
 KEYBOARD_EXIT_OPTIONS = (
@@ -93,6 +104,7 @@ KEYBOARD_EXIT_OPTIONS = (
     ("none", "Ignorar o teclado"),
 )
 DROP_PLACEHOLDER = "Arraste imagens, vídeos, pastas ou links para cá"
+CSS_PLACEHOLDER = "Ex.: .card { color: white !important; }"
 TEXT_PLACEHOLDER = (
     "Digite seu texto aqui...\n\n"
     "Exemplo:\n"
@@ -123,7 +135,18 @@ POSITIONS = (
     ("Superior central", "top_center"),
     ("Inferior central", "bottom_center"),
     ("Centro", "center"),
+    ("Centro esquerdo", "center_left"),
+    ("Centro direito", "center_right"),
 )
+
+MOTIONS = (
+    ("Fixo", "fixed"),
+    ("Trocar de canto", "corners"),
+    ("Flutuar pela tela", "float"),
+)
+
+ELEMENT_ICONS = {"text": "text", "image": "images", "web": "web"}
+ELEMENT_NAMES = {"text": "Texto {number}", "image": "Imagem {number}", "web": "Web {number}"}
 
 # The editor shows text at half of its on-screen size so large fonts
 # (up to 300 pt) stay editable; sizes are converted back when saving.
@@ -457,7 +480,7 @@ class OpenSCRCreator(
         self.media = []
         self._loading_media = False
         self.background_color = "#000000"
-        self.text_layers = []
+        self.elements = []
         self.current_layer = -1
         self._loading_layer = False
         self.preview_effect_override = None
@@ -473,12 +496,9 @@ class OpenSCRCreator(
 
         self.setup_ui()
         self.load_preferences()
-        self.set_text_layers([
-            default_text_layer(
-                self.translate("Texto {number}").format(number=1),
-                "{weekday}, {date}\n{time_seconds}",
-            )
-        ])
+        first = default_element("text", self.translate("Texto {number}").format(number=1))
+        first["text"] = "{weekday}, {date}\n{time_seconds}"
+        self.set_elements([first])
         self.saved_project_state = self.project_state()
 
     # -----------------------------------------------------
@@ -518,6 +538,9 @@ class OpenSCRCreator(
                 kind = (item.data(Qt.UserRole) or {}).get("type")
                 if kind in ("video", "web"):
                     item.setIcon(self.media_icon(kind))
+        if hasattr(self, "layer_list"):
+            for row, element in enumerate(self.elements[:self.layer_list.count()]):
+                self.layer_list.item(row).setIcon(self.element_icon(element["type"]))
 
     def icon_button(self, name, tooltip):
         button = QToolButton()
@@ -595,7 +618,7 @@ class OpenSCRCreator(
             ("general", "Geral", self.create_general_page),
             ("images", "Mídia", self.create_images_page),
             ("effects", "Efeitos", self.create_effects_page),
-            ("text", "Textos", self.create_text_page),
+            ("layers", "Elementos", self.create_elements_page),
         )):
             button = QToolButton()
             button.setObjectName("NavButton")
@@ -734,6 +757,13 @@ class OpenSCRCreator(
         self._apply_translation()
         if hasattr(self, "text_edit"):
             self.text_edit.setPlaceholderText(self.translate(TEXT_PLACEHOLDER))
+            self.element_url.setPlaceholderText(self.translate("Ex.: http://servidor/status"))
+            self.element_selector.setPlaceholderText(self.translate("Ex.: #status"))
+            self.element_css.setPlaceholderText(self.translate(CSS_PLACEHOLDER))
+            self.element_image_path.setPlaceholderText(self.translate("Nenhuma imagem escolhida"))
+            self.element_width.setSpecialValueText(self.translate("Original"))
+            self.element_refresh.setSpecialValueText(self.translate("Nunca"))
+            self.element_interval.setPrefix(self.translate("a cada "))
         if hasattr(self, "saver_name"):
             self.saver_name.setPlaceholderText(self.translate("Ex.: Avisos da recepção"))
             self.exit_sequence.setPlaceholderText(self.translate("Ex.: sair"))
@@ -1163,25 +1193,20 @@ class OpenSCRCreator(
 
         transition_group, transition_form = self.card("Transição", QFormLayout)
         self.style_form(transition_form)
-        self.transition = QComboBox()
-        self.transition.addItem("Aleatório", "random")
-        for value, label in EFFECTS:
-            self.transition.addItem(label, value)
-        self.transition.currentIndexChanged.connect(self.on_effect_settings_changed)
         self.transition_time = QDoubleSpinBox()
         self.transition_time.setRange(*TRANSITION_SECONDS_RANGE)
         self.transition_time.setValue(1.5)
         self.transition_time.setSingleStep(0.1)
         self.transition_time.setSuffix(" s")
         self.transition_time.valueChanged.connect(self.on_effect_settings_changed)
-        transition_form.addRow("Transição:", self.transition)
         transition_form.addRow("Duração transição:", self.transition_time)
         left.addWidget(transition_group)
 
         effects_group, effects_layout = self.card("Efeitos de transição")
         effects_layout.addWidget(self.hint(
-            "Efeitos sorteados quando a transição é Aleatório. Clique em um "
-            "efeito para vê-lo na pré-visualização."
+            "Marque os efeitos usados entre os slides. Eles se alternam na "
+            "ordem da lista ou, com \"Escolher aleatoriamente\", são sorteados. "
+            "Clique em um efeito para vê-lo na pré-visualização."
         ))
         self.effects_list = QListWidget()
         for value, label in EFFECTS:
@@ -1207,6 +1232,8 @@ class OpenSCRCreator(
         effect_buttons.addStretch()
         effects_layout.addLayout(effect_buttons)
         self.random_effects = QCheckBox("Escolher aleatoriamente")
+        self.random_effects.setChecked(True)
+        self.random_effects.toggled.connect(self.on_effect_settings_changed)
         effects_layout.addWidget(self.random_effects)
         left.addWidget(effects_group, 1)
 
@@ -1258,10 +1285,9 @@ class OpenSCRCreator(
             return
         if self.preview_effect_override:
             effects = [self.preview_effect_override]
-        elif self.transition.currentData() == "random":
-            effects = self.checked_effects() or [value for value, _ in EFFECTS]
         else:
-            effects = [self.transition.currentData()]
+            # The screen saver falls back to fade when nothing is checked.
+            effects = self.checked_effects() or ["fade"]
         preview = self.transition_preview
         preview.duration = self.transition_time.value()
         preview.set_effects(effects)
@@ -1273,10 +1299,10 @@ class OpenSCRCreator(
             )
 
     # -----------------------------------------------------
-    # PAGE: TEXTS
+    # PAGE: ELEMENTS
     # -----------------------------------------------------
 
-    def create_text_page(self):
+    def create_elements_page(self):
         page = QWidget()
         layout = QHBoxLayout(page)
         layout.setContentsMargins(14, 4, 14, 10)
@@ -1285,29 +1311,43 @@ class OpenSCRCreator(
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(4)
-        layers_group, layers_layout = self.card("Textos na tela")
+        layers_group, layers_layout = self.card("Elementos na tela")
         layers_layout.addWidget(self.hint(
-            "Cada texto tem posição, cor, margens e formatação próprias. "
-            "Marque ou desmarque para exibir; dê duplo clique para renomear."
+            "Textos, imagens e páginas web exibidos sobre o papel de parede. "
+            "O último da lista fica por cima. Marque ou desmarque para exibir; "
+            "dê duplo clique para renomear."
         ))
         self.layer_list = QListWidget()
-        # Height follows the number of texts (see fit_layer_list_height).
+        # Height follows the number of elements (see fit_layer_list_height).
         self.layer_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.layer_list.currentRowChanged.connect(self.select_text_layer)
         self.layer_list.itemChanged.connect(self.on_layer_item_changed)
         layers_layout.addWidget(self.layer_list)
 
+        add_buttons = QHBoxLayout()
+        add_buttons.setSpacing(6)
+        self.add_element_buttons = []
+        for kind, label, tooltip in (
+            ("text", "Texto", "Adicionar texto"),
+            ("image", "Imagem", "Adicionar imagem"),
+            ("web", "Web", "Adicionar página web"),
+        ):
+            button = QPushButton(label)
+            button.setToolTip(tooltip)
+            self.bind_icon(button, "add")
+            button.clicked.connect(lambda _=False, kind=kind: self.add_element(kind))
+            add_buttons.addWidget(button)
+            self.add_element_buttons.append(button)
+        add_buttons.addStretch()
+        layers_layout.addLayout(add_buttons)
+
         layer_buttons = QHBoxLayout()
-        add_layer = QPushButton("Adicionar texto")
-        self.bind_icon(add_layer, "add")
-        add_layer.clicked.connect(self.add_text_layer)
-        layer_buttons.addWidget(add_layer)
         layer_buttons.addStretch()
         for name, tooltip, handler in (
-            ("duplicate", "Duplicar texto", self.duplicate_text_layer),
+            ("duplicate", "Duplicar elemento", self.duplicate_text_layer),
             ("up", "Mover para cima", lambda: self.move_text_layer(-1)),
             ("down", "Mover para baixo", lambda: self.move_text_layer(1)),
-            ("remove", "Remover texto", self.remove_text_layer),
+            ("remove", "Remover elemento", self.remove_text_layer),
         ):
             button = self.icon_button(name, tooltip)
             button.clicked.connect(handler)
@@ -1324,7 +1364,10 @@ class OpenSCRCreator(
         self.layout_preview.clicked.connect(self.open_layout_preview)
         preview_layout.addWidget(self.layout_preview, 0, Qt.AlignHCenter)
         expand_row = QHBoxLayout()
-        expand_row.addWidget(self.hint("Clique na pré-visualização para ampliar."), 1)
+        expand_row.addWidget(self.hint(
+            "Páginas web aparecem como um retângulo; use Visualizar para ver o "
+            "conteúdo real."
+        ), 1)
         expand_button = self.icon_button("expand", "Ampliar pré-visualização")
         expand_button.clicked.connect(self.open_layout_preview)
         expand_row.addWidget(expand_button)
@@ -1339,8 +1382,32 @@ class OpenSCRCreator(
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(4)
+        right.addWidget(self.create_text_editor_card())
+        right.addWidget(self.create_image_editor_card())
+        right.addWidget(self.create_web_editor_card())
+        right.addWidget(self.create_placement_card())
 
-        self.layer_editor, editor_layout = self.card("Texto selecionado")
+        self.variables_group, variables_layout = self.card("Variáveis disponíveis")
+        variables_layout.addWidget(self.hint(
+            "Dê duplo clique para inserir no texto selecionado. Os exemplos "
+            "seguem o formato regional do Windows deste computador, que é o "
+            "mesmo usado pelo protetor de tela."
+        ))
+        self.variables_list = QListWidget()
+        self.variables_list.setMinimumHeight(200)
+        self.variables_list.itemDoubleClicked.connect(self.insert_variable)
+        variables_layout.addWidget(self.variables_list, 1)
+        right.addWidget(self.variables_group, 1)
+        right.addStretch()
+        self.refresh_variables_list()
+
+        right_widget = QWidget()
+        right_widget.setLayout(right)
+        layout.addWidget(right_widget, 3)
+        return self.scroll_page(page)
+
+    def create_text_editor_card(self):
+        self.layer_editor, editor_layout = self.card("Texto")
         self.text_edit = QTextEdit()
         self.text_edit.setMinimumHeight(110)
         self.text_edit.setPlaceholderText(TEXT_PLACEHOLDER)
@@ -1375,32 +1442,12 @@ class OpenSCRCreator(
         form = QFormLayout()
         self.style_form(form)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        self.text_position = QComboBox()
-        for label, value in POSITIONS:
-            self.text_position.addItem(label, value)
-        self.text_position.currentIndexChanged.connect(self.commit_text_layer)
         self.base_size = QSpinBox()
         self.base_size.setRange(TEXT_SIZE_MIN, TEXT_SIZE_MAX)
         self.base_size.setSuffix(" pt")
         self.base_size.valueChanged.connect(self.on_base_size_changed)
         self.color_button = self.create_color_button("#FFFFFF")
         self.color_button.clicked.connect(self.select_color)
-
-        self.margin_top = QSpinBox()
-        self.margin_right = QSpinBox()
-        self.margin_bottom = QSpinBox()
-        self.margin_left = QSpinBox()
-        margins_layout = QHBoxLayout()
-        for label, margin in (
-            ("Sup", self.margin_top), ("Dir", self.margin_right),
-            ("Inf", self.margin_bottom), ("Esq", self.margin_left),
-        ):
-            margin.setRange(0, MARGIN_MAX)
-            margin.valueChanged.connect(self.commit_text_layer)
-            margin_label = QLabel(label)
-            margin_label.setObjectName("MutedLabel")
-            margins_layout.addWidget(margin_label)
-            margins_layout.addWidget(margin, 1)
 
         self.shadow_enabled = QCheckBox("Sombra ativa")
         self.shadow_enabled.toggled.connect(self.commit_text_layer)
@@ -1423,32 +1470,178 @@ class OpenSCRCreator(
         shadow_form.addRow("Opacidade:", self.shadow_opacity)
         self.shadow_enabled.toggled.connect(self.shadow_options.setVisible)
 
-        form.addRow("Posição:", self.text_position)
         form.addRow("Tamanho base:", self.base_size)
         form.addRow("Cor:", self.color_button)
-        form.addRow("Margens (sup/dir/inf/esq):", margins_layout)
         form.addRow("Sombra:", self.shadow_enabled)
         form.addRow(self.shadow_options)
         editor_layout.addLayout(form)
-        right.addWidget(self.layer_editor)
+        return self.layer_editor
 
-        variables_group, variables_layout = self.card("Variáveis disponíveis")
-        variables_layout.addWidget(self.hint(
-            "Dê duplo clique para inserir no texto selecionado. Os exemplos "
-            "seguem o formato regional do Windows deste computador, que é o "
-            "mesmo usado pelo protetor de tela."
+    def create_image_editor_card(self):
+        self.image_editor, form = self.card("Imagem", QFormLayout)
+        self.style_form(form)
+        self.element_image_path = QLineEdit()
+        self.element_image_path.setReadOnly(True)
+        self.element_image_path.setPlaceholderText("Nenhuma imagem escolhida")
+        choose = QPushButton("Escolher...")
+        choose.clicked.connect(self.choose_element_image)
+        file_row = QHBoxLayout()
+        file_row.addWidget(self.element_image_path, 1)
+        file_row.addWidget(choose)
+        self.element_width = QSpinBox()
+        self.element_width.setRange(*ELEMENT_SIZE_RANGE)
+        self.element_width.setSingleStep(10)
+        self.element_width.setSuffix(" px")
+        self.element_width.setSpecialValueText("Original")
+        self.element_width.valueChanged.connect(self.commit_text_layer)
+        form.addRow("Arquivo:", file_row)
+        form.addRow("Largura:", self.element_width)
+        form.addRow(self.hint(
+            "PNG com transparência é desenhado sem fundo. A altura acompanha a "
+            "proporção da imagem; tamanhos em pixels de uma tela 1920x1080."
         ))
-        self.variables_list = QListWidget()
-        self.variables_list.setMinimumHeight(200)
-        self.variables_list.itemDoubleClicked.connect(self.insert_variable)
-        variables_layout.addWidget(self.variables_list, 1)
-        right.addWidget(variables_group, 1)
-        self.refresh_variables_list()
+        return self.image_editor
 
-        right_widget = QWidget()
-        right_widget.setLayout(right)
-        layout.addWidget(right_widget, 3)
-        return self.scroll_page(page)
+    def create_web_editor_card(self):
+        self.web_editor, form = self.card("Página web", QFormLayout)
+        self.style_form(form)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.element_url = QLineEdit()
+        self.element_url.setPlaceholderText("Ex.: http://servidor/status")
+        self.element_url.editingFinished.connect(self.commit_element_url)
+        self.element_web_width = QSpinBox()
+        self.element_web_height = QSpinBox()
+        size_row = QHBoxLayout()
+        separator = QLabel("x")
+        separator.setObjectName("MutedLabel")
+        for spin in (self.element_web_width, self.element_web_height):
+            spin.setRange(*WEB_ELEMENT_SIZE_RANGE)
+            spin.setSingleStep(10)
+            spin.setSuffix(" px")
+            spin.valueChanged.connect(self.commit_text_layer)
+        size_row.addWidget(self.element_web_width, 1)
+        size_row.addWidget(separator)
+        size_row.addWidget(self.element_web_height, 1)
+        self.element_zoom = QSpinBox()
+        self.element_zoom.setRange(*WEB_ZOOM_RANGE)
+        self.element_zoom.setSingleStep(10)
+        self.element_zoom.setSuffix(" %")
+        self.element_zoom.valueChanged.connect(self.commit_text_layer)
+        self.element_refresh = QSpinBox()
+        self.element_refresh.setRange(*WEB_REFRESH_MINUTES_RANGE)
+        self.element_refresh.setSuffix(" min")
+        self.element_refresh.setSpecialValueText("Nunca")
+        self.element_refresh.valueChanged.connect(self.commit_text_layer)
+        self.element_transparent = QCheckBox("Fundo transparente")
+        self.element_transparent.setToolTip(
+            "Remove o fundo da página: só o conteúdo aparece sobre o papel de parede."
+        )
+        self.element_transparent.toggled.connect(self.commit_text_layer)
+        self.element_selector = QLineEdit()
+        self.element_selector.setMaxLength(MAX_CSS_SELECTOR)
+        self.element_selector.setPlaceholderText("Ex.: #status")
+        self.element_selector.editingFinished.connect(self.commit_text_layer)
+        self.element_css = QPlainTextEdit()
+        self.element_css.setPlaceholderText(CSS_PLACEHOLDER)
+        self.element_css.setMaximumHeight(80)
+        self.element_css.textChanged.connect(self.commit_text_layer)
+        form.addRow("Endereço:", self.element_url)
+        form.addRow("Tamanho:", size_row)
+        form.addRow("Zoom:", self.element_zoom)
+        form.addRow("Recarregar a cada:", self.element_refresh)
+        form.addRow("", self.element_transparent)
+        form.addRow("Mostrar só esta parte:", self.element_selector)
+        form.addRow("CSS adicional:", self.element_css)
+        form.addRow(self.hint(
+            "A página continua viva e atualiza sozinha (bom para painéis de "
+            "status). Com fundo transparente, o fundo da página some e fica só "
+            "o conteúdo. Em \"Mostrar só esta parte\" informe um seletor CSS "
+            "(ex.: #status ou .painel) para esconder o resto da página; a parte "
+            "escolhida vai para o canto superior esquerdo do elemento."
+        ))
+        return self.web_editor
+
+    def create_placement_card(self):
+        self.placement_editor, form = self.card("Posição e movimento", QFormLayout)
+        self.style_form(form)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.text_position = QComboBox()
+        for label, value in POSITIONS:
+            self.text_position.addItem(label, value)
+        self.text_position.currentIndexChanged.connect(self.commit_text_layer)
+
+        self.margin_top = QSpinBox()
+        self.margin_right = QSpinBox()
+        self.margin_bottom = QSpinBox()
+        self.margin_left = QSpinBox()
+        margins_layout = QHBoxLayout()
+        for label, margin in (
+            ("Sup", self.margin_top), ("Dir", self.margin_right),
+            ("Inf", self.margin_bottom), ("Esq", self.margin_left),
+        ):
+            margin.setRange(0, MARGIN_MAX)
+            margin.valueChanged.connect(self.commit_text_layer)
+            margin_label = QLabel(label)
+            margin_label.setObjectName("MutedLabel")
+            margins_layout.addWidget(margin_label)
+            margins_layout.addWidget(margin, 1)
+
+        self.element_motion = QComboBox()
+        for label, value in MOTIONS:
+            self.element_motion.addItem(label, value)
+        self.element_motion.currentIndexChanged.connect(self.commit_text_layer)
+        self.element_interval = QSpinBox()
+        self.element_interval.setRange(*MOTION_INTERVAL_RANGE)
+        self.element_interval.setPrefix("a cada ")
+        self.element_interval.setSuffix(" s")
+        self.element_interval.setToolTip("Tempo em cada canto")
+        self.element_interval.valueChanged.connect(self.commit_text_layer)
+        self.element_speed = QSpinBox()
+        self.element_speed.setRange(*MOTION_SPEED_RANGE)
+        self.element_speed.setSingleStep(10)
+        self.element_speed.setSuffix(" px/s")
+        self.element_speed.setToolTip("Velocidade do movimento")
+        self.element_speed.valueChanged.connect(self.commit_text_layer)
+        self.element_opacity = QSpinBox()
+        self.element_opacity.setRange(0, 100)
+        self.element_opacity.setSuffix(" %")
+        self.element_opacity.valueChanged.connect(self.commit_text_layer)
+
+        form.addRow("Posição:", self.text_position)
+        form.addRow("Margens (sup/dir/inf/esq):", margins_layout)
+        motion_row = QHBoxLayout()
+        motion_row.addWidget(self.element_motion, 2)
+        motion_row.addWidget(self.element_interval, 1)
+        motion_row.addWidget(self.element_speed, 1)
+        form.addRow("Movimento:", motion_row)
+        form.addRow("Opacidade:", self.element_opacity)
+        self.motion_hint = self.hint(
+            "Trocar de canto percorre os quatro cantos da tela; flutuar move o "
+            "elemento devagar, quicando nas bordas. Ambos evitam marcar a tela."
+        )
+        form.addRow(self.motion_hint)
+        return self.placement_editor
+
+    def update_element_editors(self):
+        """Show the cards of the selected element type."""
+        element = self.elements[self.current_layer] if self.current_layer >= 0 else None
+        kind = element["type"] if element else None
+        self.layer_editor.setVisible(kind in (None, "text"))
+        self.variables_group.setVisible(kind in (None, "text"))
+        self.image_editor.setVisible(kind == "image")
+        self.web_editor.setVisible(kind == "web")
+        for card in (self.layer_editor, self.image_editor, self.web_editor,
+                     self.placement_editor, self.variables_group):
+            card.setEnabled(element is not None)
+        motion = self.element_motion.currentData()
+        self.element_interval.setVisible(motion == "corners")
+        self.element_speed.setVisible(motion == "float")
+        self.motion_hint.setVisible(motion != "fixed")
+
+    def element_icon(self, kind):
+        colors = getattr(self, "theme_colors", None) or {"text": "#888888"}
+        return svg_icon(ELEMENT_ICONS.get(kind, "text"), colors["text"], None,
+                        colors["text"], 18, self.devicePixelRatioF())
 
     def fit_layer_list_height(self):
         """Size the text list to its rows (1 to 6 visible rows)."""
@@ -1770,25 +1963,28 @@ class OpenSCRCreator(
         self.sync_images_from_widget()
 
     # -----------------------------------------------------
-    # TEXT LAYERS
+    # ELEMENTS
     # -----------------------------------------------------
 
-    def set_text_layers(self, layers):
-        self.text_layers = [copy.deepcopy(layer) for layer in layers]
-        self.rebuild_layer_list(0 if self.text_layers else -1)
+    def set_elements(self, elements):
+        self.elements = [copy.deepcopy(element) for element in elements]
+        self.rebuild_layer_list(0 if self.elements else -1)
 
     def rebuild_layer_list(self, select):
         self._loading_layer = True
         self.layer_list.clear()
-        for layer in self.text_layers:
-            item = QListWidgetItem(layer["name"])
+        for element in self.elements:
+            item = QListWidgetItem(self.element_icon(element["type"]), element["name"])
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEditable)
-            item.setCheckState(Qt.Checked if layer["enabled"] else Qt.Unchecked)
+            item.setCheckState(Qt.Checked if element["enabled"] else Qt.Unchecked)
             self.layer_list.addItem(item)
         self._loading_layer = False
         self.fit_layer_list_height()
+        full = len(self.elements) >= MAX_ELEMENTS
+        for button in self.add_element_buttons:
+            button.setEnabled(not full)
         self.current_layer = -1
-        if 0 <= select < len(self.text_layers):
+        if 0 <= select < len(self.elements):
             self.layer_list.setCurrentRow(select)
             if self.current_layer != select:
                 self.select_text_layer(select)
@@ -1797,62 +1993,162 @@ class OpenSCRCreator(
         self.refresh_layout_preview()
 
     def select_text_layer(self, index):
-        self.current_layer = index if 0 <= index < len(self.text_layers) else -1
-        self.layer_editor.setEnabled(self.current_layer >= 0)
+        self.current_layer = index if 0 <= index < len(self.elements) else -1
         if self.current_layer < 0:
             self._loading_layer = True
             self.text_edit.clear()
             self._loading_layer = False
+            self.update_element_editors()
             self.refresh_layout_preview()
             return
-        layer = self.text_layers[self.current_layer]
+        element = self.elements[self.current_layer]
         self._loading_layer = True
         try:
-            self.base_size.setValue(layer["size"])
-            self.set_formatted_text(layer["text"], layer["size"])
-            self.set_combo_data(self.text_position, layer["position"])
-            self.update_color_button(self.color_button, layer["color"])
-            margin = layer["margin"]
+            kind = element["type"]
+            if kind == "text":
+                self.base_size.setValue(element["size"])
+                self.set_formatted_text(element["text"], element["size"])
+                self.update_color_button(self.color_button, element["color"])
+                shadow = element["shadow"]
+                self.shadow_enabled.setChecked(shadow["enabled"])
+                self.shadow_options.setVisible(shadow["enabled"])
+                self.update_color_button(self.shadow_color_button, shadow["color"])
+                self.shadow_x.setValue(shadow["offset_x"])
+                self.shadow_y.setValue(shadow["offset_y"])
+                self.shadow_opacity.setValue(shadow["opacity"])
+            elif kind == "image":
+                self.element_image_path.setText(element["path"])
+                self.element_image_path.setToolTip(element["path"])
+                self.element_width.setValue(element["width"])
+            else:
+                self.element_url.setText(element["url"])
+                self.element_web_width.setValue(element["width"])
+                self.element_web_height.setValue(element["height"])
+                self.element_zoom.setValue(element["zoom"])
+                self.element_refresh.setValue(element["refresh_minutes"])
+                self.element_transparent.setChecked(element["transparent"])
+                self.element_selector.setText(element["selector"])
+                self.element_css.setPlainText(element["css"])
+            self.set_combo_data(self.text_position, element["position"])
+            margin = element["margin"]
             self.margin_top.setValue(margin["top"])
             self.margin_right.setValue(margin["right"])
             self.margin_bottom.setValue(margin["bottom"])
             self.margin_left.setValue(margin["left"])
-            shadow = layer["shadow"]
-            self.shadow_enabled.setChecked(shadow["enabled"])
-            self.shadow_options.setVisible(shadow["enabled"])
-            self.update_color_button(self.shadow_color_button, shadow["color"])
-            self.shadow_x.setValue(shadow["offset_x"])
-            self.shadow_y.setValue(shadow["offset_y"])
-            self.shadow_opacity.setValue(shadow["opacity"])
+            self.set_combo_data(self.element_motion, element["motion"])
+            self.element_interval.setValue(element["interval_seconds"])
+            self.element_speed.setValue(element["speed"])
+            self.element_opacity.setValue(element["opacity"])
         finally:
             self._loading_layer = False
+        self.update_element_editors()
         self.refresh_layout_preview()
 
     def commit_text_layer(self, *args):
-        """Copy the editor state into the selected layer."""
+        """Copy the editor state into the selected element."""
         if self._loading_layer or self.current_layer < 0:
             return
-        layer = self.text_layers[self.current_layer]
-        layer["text"] = self.get_formatted_text(layer["size"])
-        layer["position"] = self.text_position.currentData()
-        layer["margin"] = {
+        element = self.elements[self.current_layer]
+        kind = element["type"]
+        if kind == "text":
+            element["text"] = self.get_formatted_text(element["size"])
+            element["shadow"].update({
+                "enabled": self.shadow_enabled.isChecked(),
+                "offset_x": self.shadow_x.value(),
+                "offset_y": self.shadow_y.value(),
+                "opacity": self.shadow_opacity.value(),
+            })
+        elif kind == "image":
+            element["width"] = self.element_width.value()
+        else:
+            element["width"] = self.element_web_width.value()
+            element["height"] = self.element_web_height.value()
+            element["zoom"] = self.element_zoom.value()
+            element["refresh_minutes"] = self.element_refresh.value()
+            element["transparent"] = self.element_transparent.isChecked()
+            element["css"] = self.element_css.toPlainText()[:MAX_CUSTOM_CSS]
+            selector = self.element_selector.text().strip()
+            element["selector"] = sanitize_selector(selector)
+            if selector and not element["selector"]:
+                self.element_selector.setToolTip(self.translate(
+                    "Seletor inválido: não use chaves, ponto e vírgula ou \"<\"."
+                ))
+                self.element_selector.setStyleSheet("border-color: #E5484D;")
+            else:
+                self.element_selector.setToolTip("")
+                self.element_selector.setStyleSheet("")
+        element["position"] = self.text_position.currentData()
+        element["margin"] = {
             "top": self.margin_top.value(),
             "right": self.margin_right.value(),
             "bottom": self.margin_bottom.value(),
             "left": self.margin_left.value(),
         }
-        layer["shadow"].update({
-            "enabled": self.shadow_enabled.isChecked(),
-            "offset_x": self.shadow_x.value(),
-            "offset_y": self.shadow_y.value(),
-            "opacity": self.shadow_opacity.value(),
-        })
+        element["motion"] = self.element_motion.currentData()
+        element["interval_seconds"] = self.element_interval.value()
+        element["speed"] = self.element_speed.value()
+        element["opacity"] = self.element_opacity.value()
+        self.update_element_editors()
+        self.refresh_layout_preview()
+
+    def commit_element_url(self):
+        if self._loading_layer or self.current_layer < 0:
+            return
+        element = self.elements[self.current_layer]
+        if element["type"] != "web":
+            return
+        text = self.element_url.text().strip()
+        clean = sanitize_url(text) if text else ""
+        if clean is None:
+            self.show_message(
+                QMessageBox.Warning,
+                self.translate(
+                    "Endereço inválido. Use um endereço http ou https, sem "
+                    "usuário e senha."
+                ),
+            )
+            self.element_url.setText(element["url"])
+            return
+        element["url"] = clean
+        if clean != text:
+            self.element_url.setText(clean)
+        self.refresh_layout_preview()
+
+    def choose_element_image(self):
+        if self.current_layer < 0 or self.elements[self.current_layer]["type"] != "image":
+            return
+        patterns = " ".join(f"*{extension}" for extension in sorted(IMAGE_EXTENSIONS))
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            self.translate("Escolher imagem"),
+            "",
+            f"{self.translate('Imagens')} ({patterns})",
+        )
+        if not filename:
+            return
+        filename = os.path.abspath(filename)
+        try:
+            too_big = os.path.getsize(filename) > MAX_ELEMENT_IMAGE_BYTES
+        except OSError:
+            too_big = False
+        if not is_supported_image(filename) or too_big:
+            self.show_message(
+                QMessageBox.Warning,
+                self.translate("Escolha uma imagem suportada de até 20 MB."),
+            )
+            return
+        element = self.elements[self.current_layer]
+        element["path"] = filename
+        self.element_image_path.setText(filename)
+        self.element_image_path.setToolTip(filename)
         self.refresh_layout_preview()
 
     def on_base_size_changed(self, value):
         if self._loading_layer or self.current_layer < 0:
             return
-        layer = self.text_layers[self.current_layer]
+        layer = self.elements[self.current_layer]
+        if layer["type"] != "text":
+            return
         # Unformatted text follows the base size; explicit [size] tags stay.
         markup = self.get_formatted_text(layer["size"])
         layer["size"] = value
@@ -1867,9 +2163,9 @@ class OpenSCRCreator(
         if self._loading_layer:
             return
         row = self.layer_list.row(item)
-        if not 0 <= row < len(self.text_layers):
+        if not 0 <= row < len(self.elements):
             return
-        layer = self.text_layers[row]
+        layer = self.elements[row]
         name = item.text().strip()[:80]
         layer["name"] = name or layer["name"]
         layer["enabled"] = item.checkState() == Qt.Checked
@@ -1879,36 +2175,52 @@ class OpenSCRCreator(
             self._loading_layer = False
         self.refresh_layout_preview()
 
-    def add_text_layer(self):
-        if len(self.text_layers) >= MAX_TEXT_LAYERS:
+    def add_element(self, kind):
+        if len(self.elements) >= MAX_ELEMENTS:
             return
-        used = {layer["position"] for layer in self.text_layers}
+        if kind == "web" and sum(e["type"] == "web" for e in self.elements) >= MAX_WEB_ELEMENTS:
+            self.show_message(
+                QMessageBox.Information,
+                self.translate("No máximo {count} elementos web são suportados.").format(
+                    count=MAX_WEB_ELEMENTS),
+            )
+            return
+        used = {element["position"] for element in self.elements}
         position = next(
             (value for _, value in POSITIONS if value not in used), "center"
         )
-        layer = default_text_layer(
-            self.translate("Texto {number}").format(number=len(self.text_layers) + 1),
-            "",
+        number = sum(element["type"] == kind for element in self.elements) + 1
+        element = default_element(
+            kind,
+            self.translate(ELEMENT_NAMES[kind]).format(number=number),
             position,
         )
-        self.text_layers.append(layer)
-        self.rebuild_layer_list(len(self.text_layers) - 1)
-        self.text_edit.setFocus()
+        self.elements.append(element)
+        self.rebuild_layer_list(len(self.elements) - 1)
+        if kind == "text":
+            self.text_edit.setFocus()
+        elif kind == "image":
+            self.choose_element_image()
+        else:
+            self.element_url.setFocus()
 
     def duplicate_text_layer(self):
-        if self.current_layer < 0 or len(self.text_layers) >= MAX_TEXT_LAYERS:
+        if self.current_layer < 0 or len(self.elements) >= MAX_ELEMENTS:
             return
-        layer = copy.deepcopy(self.text_layers[self.current_layer])
+        layer = copy.deepcopy(self.elements[self.current_layer])
+        if layer["type"] == "web" and sum(
+                e["type"] == "web" for e in self.elements) >= MAX_WEB_ELEMENTS:
+            return
         layer["name"] = f"{layer['name']} ({self.translate('cópia')})"[:80]
-        self.text_layers.insert(self.current_layer + 1, layer)
+        self.elements.insert(self.current_layer + 1, layer)
         self.rebuild_layer_list(self.current_layer + 1)
 
     def move_text_layer(self, step):
         index = self.current_layer
         target = index + step
-        if index < 0 or not 0 <= target < len(self.text_layers):
+        if index < 0 or not 0 <= target < len(self.elements):
             return
-        layers = self.text_layers
+        layers = self.elements
         layers[index], layers[target] = layers[target], layers[index]
         self.rebuild_layer_list(target)
 
@@ -1916,19 +2228,19 @@ class OpenSCRCreator(
         if self.current_layer < 0:
             return
         index = self.current_layer
-        del self.text_layers[index]
-        self.rebuild_layer_list(min(index, len(self.text_layers) - 1))
+        del self.elements[index]
+        self.rebuild_layer_list(min(index, len(self.elements) - 1))
 
     def refresh_layout_preview(self):
         if hasattr(self, "layout_preview"):
-            self.layout_preview.set_layers(self.text_layers, self.current_layer)
+            self.layout_preview.set_layers(self.elements, self.current_layer)
 
     # -----------------------------------------------------
     # TEXT EDITOR
     # -----------------------------------------------------
 
     def insert_variable(self, item):
-        if self.current_layer < 0:
+        if self.current_layer < 0 or self.elements[self.current_layer]["type"] != "text":
             return
         cursor = self.text_edit.textCursor()
         cursor.insertText(item.data(Qt.UserRole))
@@ -2016,7 +2328,9 @@ class OpenSCRCreator(
     def select_color(self):
         if self.current_layer < 0:
             return
-        layer = self.text_layers[self.current_layer]
+        layer = self.elements[self.current_layer]
+        if layer["type"] != "text":
+            return
         color = QColorDialog.getColor(QColor(layer["color"]), self)
         if color.isValid():
             layer["color"] = color.name().upper()
@@ -2026,7 +2340,9 @@ class OpenSCRCreator(
     def select_shadow_color(self):
         if self.current_layer < 0:
             return
-        shadow = self.text_layers[self.current_layer]["shadow"]
+        if self.elements[self.current_layer]["type"] != "text":
+            return
+        shadow = self.elements[self.current_layer]["shadow"]
         color = QColorDialog.getColor(QColor(shadow["color"]), self)
         if color.isValid():
             shadow["color"] = color.name().upper()
@@ -2051,13 +2367,18 @@ class OpenSCRCreator(
             "images": list(self.images),
             "display_seconds": self.display_time.value(),
             "transition_seconds": self.transition_time.value(),
-            "transition": self.transition.currentData(),
+            "transition": "random" if self.random_effects.isChecked() else "sequence",
             "transition_effects": self.checked_effects(),
             "transition_random": self.random_effects.isChecked(),
             "image_fit": self.image_fit.currentData(),
             "image_order": self.image_order.currentData(),
             "background_color": self.background_color,
-            "texts": copy.deepcopy(self.text_layers),
+            "elements": copy.deepcopy(self.elements),
+            # Text elements only: lets OpenSCR 2.1 open the project.
+            "texts": [
+                copy.deepcopy(element) for element in self.elements
+                if element["type"] == "text"
+            ],
             "general": self.get_general(),
         }
 
@@ -2387,26 +2708,21 @@ class OpenSCRCreator(
             config.get("display_seconds", 8), *DISPLAY_SECONDS_RANGE, 8.0, float))
         self.transition_time.setValue(clamp_number(
             config.get("transition_seconds", 1.5), *TRANSITION_SECONDS_RANGE, 1.5, float))
-        self.set_combo_data(self.transition, config.get("transition", "random"))
         self.set_combo_data(self.image_fit, config.get("image_fit", "cover"))
         self.set_combo_data(self.image_order, config.get("image_order", "forward"))
         self.background_color = sanitize_color(config.get("background_color"), "#000000")
         self.update_color_button(self.background_button, self.background_color)
 
-        configured_effects = config.get(
-            "transition_effects", [value for value, _ in EFFECTS]
-        )
-        if not isinstance(configured_effects, list):
-            configured_effects = []
+        configured_effects, random_order = resolve_transitions(config)
         for index in range(self.effects_list.count()):
             item = self.effects_list.item(index)
             item.setCheckState(
                 Qt.Checked if item.data(Qt.UserRole) in configured_effects
                 else Qt.Unchecked
             )
-        self.random_effects.setChecked(bool(config.get("transition_random", False)))
+        self.random_effects.setChecked(random_order)
 
-        self.set_text_layers(normalize_text_layers(config))
+        self.set_elements(normalize_elements(config))
         self.set_general(sanitize_general(config))
         self.refresh_previews()
         self.refresh_transition_preview()

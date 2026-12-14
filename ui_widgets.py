@@ -430,7 +430,10 @@ _ALIGN = {
     "top_right": ("right", "top"), "center": ("center", "middle"),
     "bottom_left": ("left", "bottom"), "bottom_center": ("center", "bottom"),
     "bottom_right": ("right", "bottom"),
+    "center_left": ("left", "middle"), "center_right": ("right", "middle"),
 }
+_FRACTION = {"left": 0.0, "center": 0.5, "right": 1.0,
+             "top": 0.0, "middle": 0.5, "bottom": 1.0}
 
 
 def markup_to_html(markup, base_size, scale, color):
@@ -461,7 +464,8 @@ def markup_to_html(markup, base_size, scale, color):
 
 
 class LayoutPreview(QWidget):
-    """Scaled 1920x1080 screen showing where every text layer is drawn.
+    """Scaled 1920x1080 screen showing where every element is drawn
+    (texts, images, and web pages as a labelled rectangle).
 
     Emits clicked() on a left click (used to open an enlarged copy)."""
 
@@ -478,6 +482,7 @@ class LayoutPreview(QWidget):
         self.selected = -1
         self.examples = None
         self.accent = QColor("#4F8CFF")
+        self.element_pixmaps = {}
         self.clock = QTimer(self)
         self.clock.timeout.connect(self.update)
         self.clock.start(1000)
@@ -498,7 +503,7 @@ class LayoutPreview(QWidget):
     def copy_state(self, other):
         """Show exactly what another preview shows."""
         for name in ("background_pixmap", "background", "fit", "layers",
-                     "selected", "examples", "accent"):
+                     "selected", "examples", "accent", "element_pixmaps"):
             setattr(self, name, getattr(other, name))
         self.update()
 
@@ -535,9 +540,99 @@ class LayoutPreview(QWidget):
 
         scale = screen.width() / REFERENCE_WIDTH
         for index, layer in enumerate(self.layers):
-            if layer["enabled"] and layer["text"]:
-                self._draw_layer(painter, screen, scale, layer, index == self.selected)
+            if not layer["enabled"]:
+                continue
+            selected = index == self.selected
+            painter.save()
+            painter.setOpacity(layer.get("opacity", 100) / 100.0)
+            kind = layer.get("type", "text")
+            if kind == "text" and layer["text"]:
+                self._draw_layer(painter, screen, scale, layer, selected)
+            elif kind in ("image", "web"):
+                self._draw_box_element(painter, screen, scale, layer, selected)
+            painter.restore()
         painter.end()
+
+    def _element_pixmap(self, path):
+        """(preview pixmap, width of the original image) of an image element."""
+        if path not in self.element_pixmaps:
+            if len(self.element_pixmaps) > 32:
+                self.element_pixmaps.clear()
+            original = QPixmap(str(path)) if path else QPixmap()
+            if original.isNull():
+                self.element_pixmaps[path] = (None, 0)
+            else:
+                preview = original
+                if max(original.width(), original.height()) > 1024:
+                    preview = original.scaled(1024, 1024, Qt.KeepAspectRatio,
+                                              Qt.SmoothTransformation)
+                self.element_pixmaps[path] = (preview, original.width())
+        return self.element_pixmaps[path]
+
+    def _draw_box_element(self, painter, screen, scale, layer, selected):
+        """Image or web element, sized and placed like the runtime does."""
+        margin = layer["margin"]
+        area = QRectF(
+            screen.left() + margin["left"] * scale,
+            screen.top() + margin["top"] * scale,
+            screen.width() - (margin["left"] + margin["right"]) * scale,
+            screen.height() - (margin["top"] + margin["bottom"]) * scale,
+        )
+        if area.width() <= 4 or area.height() <= 4:
+            return
+        pixmap = None
+        if layer["type"] == "image":
+            pixmap, original_width = self._element_pixmap(layer.get("path", ""))
+            if pixmap is None:
+                natural_w, natural_h = 320.0, 180.0
+            else:
+                natural_w = float(original_width)
+                natural_h = natural_w * pixmap.height() / pixmap.width()
+            width = float(layer.get("width") or natural_w)
+            height = width * natural_h / natural_w
+        else:
+            width = float(layer.get("width", 480))
+            height = float(layer.get("height", 270))
+        width *= scale
+        height *= scale
+        fit = min(1.0, area.width() / width, area.height() / height)
+        width *= fit
+        height *= fit
+        horizontal, vertical = _ALIGN.get(layer["position"], ("right", "bottom"))
+        rect = QRectF(
+            area.left() + (area.width() - width) * _FRACTION[horizontal],
+            area.top() + (area.height() - height) * _FRACTION[vertical],
+            width, height,
+        )
+        if pixmap is not None:
+            painter.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
+        else:
+            painter.save()
+            fill = QColor(self.accent)
+            fill.setAlpha(50)
+            painter.setBrush(fill)
+            painter.setPen(QPen(self.accent, 1.2, Qt.DashLine))
+            painter.drawRoundedRect(rect, 4, 4)
+            font = QFont("Segoe UI")
+            font.setPixelSize(max(8, min(14, int(height / 4))))
+            painter.setFont(font)
+            painter.setPen(QColor("#FFFFFF"))
+            if layer["type"] == "web":
+                label = layer.get("url") or "Web"
+                if layer.get("selector"):
+                    label += "\n" + layer["selector"]
+            else:
+                label = layer.get("name", "")
+            painter.drawText(rect.adjusted(4, 2, -4, -2),
+                             Qt.AlignCenter | Qt.TextWrapAnywhere, label)
+            painter.restore()
+        if selected:
+            painter.save()
+            painter.setOpacity(1.0)
+            painter.setPen(QPen(self.accent, 1.5, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(-4, -4, 4, 4), 6, 6)
+            painter.restore()
 
     def _draw_layer(self, painter, screen, scale, layer, selected):
         margin = layer["margin"]
