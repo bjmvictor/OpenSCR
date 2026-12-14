@@ -55,6 +55,15 @@ RESOURCE_CONFIG = 900
 
 RESOURCE_TEXT = 901
 RESOURCE_TEXT_CONFIG = 902
+RESOURCE_TEXT_LAYERS = 903
+RESOURCE_MEDIA_INFO = 904
+RESOURCE_BEHAVIOR = 905
+RESOURCE_INFO = 906
+
+RT_STRING = 6
+RT_VERSION = 16
+# Windows shows string 1 of a .scr as its name in the screen saver list.
+IDS_DESCRIPTION = 1
 
 RESOURCE_IMAGE_START = 1000
 
@@ -63,6 +72,20 @@ RESOURCE_IMAGE_START = 1000
 CONFIG_MAGIC = 0x5243534F
 
 CONFIG_VERSION = 3
+
+# "OSTL" em little endian: camadas de texto independentes.
+TEXT_LAYERS_MAGIC = 0x4C54534F
+TEXT_LAYERS_VERSION = 1
+MAX_TEXT_LAYERS = 32
+MAX_TEXT_CHARS = 20000
+
+# "OSMD" em little endian: tipo de cada slide (imagem, vídeo ou página web).
+MEDIA_INFO_MAGIC = 0x444D534F
+MEDIA_INFO_VERSION = 1
+MEDIA_TYPE_CODES = {"image": 0, "video": 1, "web": 2}
+MEDIA_FLAG_PLAY_TO_END = 1
+MAX_MEDIA_EXTENSION = 7
+MAX_VIDEO_BYTES = 30 * 1024 * 1024
 
 
 # ============================================================
@@ -220,6 +243,186 @@ def build_text_config(
     )
     
 
+def build_text_layers(layers):
+    """Pack independent text layers for the runtime (RESOURCE_TEXT_LAYERS).
+
+    Layout: <u32 magic, u32 version, u32 count> followed, for each layer,
+    by the 52-byte text config, <u32 byte length> and the UTF-16LE text.
+    """
+    layers = list(layers)[:MAX_TEXT_LAYERS]
+    data = bytearray(
+        struct.pack("<3I", TEXT_LAYERS_MAGIC, TEXT_LAYERS_VERSION, len(layers))
+    )
+    for layer in layers:
+        margin = layer["margin"]
+        shadow = layer["shadow"]
+        data += build_text_config(
+            enabled=layer["enabled"] and bool(layer["text"]),
+            font_size=layer["size"],
+            color=layer["color"],
+            position=layer["position"],
+            margin_top=margin["top"],
+            margin_right=margin["right"],
+            margin_bottom=margin["bottom"],
+            margin_left=margin["left"],
+            shadow_enabled=shadow["enabled"],
+            shadow_color=shadow["color"],
+            shadow_offset_x=shadow["offset_x"],
+            shadow_offset_y=shadow["offset_y"],
+            shadow_opacity=shadow["opacity"],
+        )
+        text = layer["text"][:MAX_TEXT_CHARS].encode("utf-16-le")
+        data += struct.pack("<I", len(text)) + text
+    return bytes(data)
+
+
+def build_media_info(media):
+    """Pack the slide table (RESOURCE_MEDIA_INFO).
+
+    Layout: <u32 magic, u32 version, u32 count> followed by one 32-byte record
+    per slide: <u32 type, u32 flags, u32 refresh seconds, u32 reserved> and
+    the file extension as 8 UTF-16 characters (Media Foundation uses it to
+    pick the container parser)."""
+    data = bytearray(
+        struct.pack("<3I", MEDIA_INFO_MAGIC, MEDIA_INFO_VERSION, len(media))
+    )
+    for item in media:
+        kind = item["type"]
+        flags = 0
+        refresh = 0
+        extension = ""
+        if kind == "video":
+            if item.get("play_to_end"):
+                flags |= MEDIA_FLAG_PLAY_TO_END
+            extension = Path(item["path"]).suffix.lower()[:MAX_MEDIA_EXTENSION]
+        elif kind == "web":
+            refresh = int(item.get("refresh_minutes", 0)) * 60
+        encoded = extension.encode("utf-16-le").ljust(16, b"\0")
+        data += struct.pack("<4I", MEDIA_TYPE_CODES[kind], flags, refresh, 0) + encoded
+    return bytes(data)
+
+
+def media_payload(item):
+    if item["type"] == "web":
+        return item["url"].encode("utf-16-le") + b"\0\0"
+    path = Path(item["path"])
+    if not path.is_file():
+        label = "Vídeo" if item["type"] == "video" else "Imagem"
+        raise FileNotFoundError(f"{label} não encontrado(a):\n{path}")
+    data = path.read_bytes()
+    if item["type"] == "video" and len(data) > MAX_VIDEO_BYTES:
+        raise RuntimeError(f"O vídeo excede o limite de 30 MB:\n{path}")
+    return data
+
+
+# "OSBH" em little endian: como a proteção de tela é encerrada.
+BEHAVIOR_MAGIC = 0x4842534F
+BEHAVIOR_VERSION = 1
+MAX_EXIT_SEQUENCE = 32
+KEYBOARD_MODES = {"any": 0, "sequence": 1, "none": 2}
+
+
+def build_behavior(general):
+    """Pack RESOURCE_BEHAVIOR: <8I> header and the exit sequence as 32
+    UTF-16 characters."""
+    flags = 0
+    if general["exit_on_mouse_move"]:
+        flags |= 1
+    if general["exit_on_click"]:
+        flags |= 2
+    if general["show_cursor"]:
+        flags |= 4
+    if general["lock_on_exit"]:
+        flags |= 8
+    sequence = general["exit_sequence"][:MAX_EXIT_SEQUENCE]
+    encoded = sequence.encode("utf-16-le")[: MAX_EXIT_SEQUENCE * 2]
+    return struct.pack(
+        "<8I",
+        BEHAVIOR_MAGIC,
+        BEHAVIOR_VERSION,
+        flags,
+        KEYBOARD_MODES[general["keyboard_exit"]],
+        int(general["mouse_threshold"]),
+        int(round(general["input_delay_seconds"] * 1000)),
+        len(encoded) // 2,
+        0,
+    ) + encoded.ljust(MAX_EXIT_SEQUENCE * 2, b"\0")
+
+
+def build_info(general):
+    text = "\0".join(
+        (general["name"], general["author"], general["description"])
+    ) + "\0"
+    return text.encode("utf-16-le")
+
+
+def build_string_table(strings):
+    """One RT_STRING block (ids 0-15): each entry is <u16 length> + UTF-16."""
+    data = bytearray()
+    for index in range(16):
+        text = strings.get(index, "")
+        encoded = text.encode("utf-16-le")
+        data += struct.pack("<H", len(encoded) // 2) + encoded
+    return bytes(data)
+
+
+def _pad4(data):
+    return data + b"\0" * ((4 - len(data) % 4) % 4)
+
+
+def _version_block(key, value=b"", value_type=1, children=b""):
+    """Serialize one VS_VERSIONINFO node: <wLength, wValueLength, wType>,
+    the UTF-16 key, padding, the value, padding and the child nodes.
+    wValueLength counts characters for text values and bytes otherwise."""
+    node = _pad4(struct.pack("<3H", 0, 0, value_type) + (key + "\0").encode("utf-16-le"))
+    if value:
+        node = _pad4(node + value)
+    node = bytearray(node + children)
+    value_length = len(value) // 2 if value_type == 1 else len(value)
+    struct.pack_into("<2H", node, 0, len(node), value_length)
+    return bytes(node)
+
+
+def build_version_info(general, version):
+    """VS_VERSIONINFO with the project name, author and description, shown
+    in the file's Properties > Details."""
+    parts = [min(int(part), 0xFFFF) for part in version.split(".")[:4]
+             if part.isdigit()] + [0, 0, 0, 0]
+    major, minor, patch, build = parts[:4]
+    fixed = struct.pack(
+        "<13I",
+        0xFEEF04BD, 0x00010000,
+        (major << 16) | minor, (patch << 16) | build,
+        (major << 16) | minor, (patch << 16) | build,
+        0x3F, 0, 0x00040004, 1, 0, 0, 0,
+    )
+    name = general["name"] or "OpenSCR Screen Saver"
+    strings = {
+        "FileDescription": name,
+        "ProductName": name,
+        "CompanyName": general["author"],
+        "LegalCopyright": general["author"],
+        "Comments": general["description"] or "Created with OpenSCR",
+        "FileVersion": version,
+        "ProductVersion": version,
+        "OriginalFilename": "OpenSCRNativeRuntime.exe",
+    }
+    entries = b"".join(
+        _version_block(key, (value + "\0").encode("utf-16-le"))
+        for key, value in strings.items() if value
+    )
+    string_table = _version_block("040904B0", children=entries)
+    string_file_info = _version_block("StringFileInfo", children=string_table)
+    translation = _version_block(
+        "Translation", struct.pack("<2H", 0x0409, 0x04B0), value_type=0
+    )
+    var_file_info = _version_block("VarFileInfo", children=translation)
+    return _version_block(
+        "VS_VERSION_INFO", fixed, value_type=0,
+        children=string_file_info + var_file_info,
+    )
+
+
 def raise_last_error(operation):
     error = ctypes.get_last_error()
 
@@ -261,7 +464,12 @@ def inject_resources(
     try:
         buffers = []
 
-        for resource_id, data in resources:
+        for entry in resources:
+            if len(entry) == 3:
+                resource_type, resource_id, data = entry
+            else:
+                resource_type = RT_RCDATA
+                resource_id, data = entry
             buffer = (
                 ctypes.c_ubyte
                 *
@@ -280,7 +488,7 @@ def inject_resources(
                     update_handle,
 
                     make_int_resource(
-                        RT_RCDATA
+                        resource_type
                     ),
 
                     make_int_resource(
@@ -475,7 +683,14 @@ def build_native_screensaver(
     text_shadow_offset_x=2,
     text_shadow_offset_y=2,
     text_shadow_opacity=180,
+
+    text_layers=None,
+    media=None,
+    general=None,
+    version="1.0.0",
 ):
+    """Build a .scr. `media` (list of {"type", "path"/"url", ...}) replaces
+    `image_paths` and adds video and web page slides."""
     destination = Path(
         destination
     ).resolve()
@@ -505,21 +720,21 @@ def build_native_screensaver(
             )
         )
 
-    images = [
-        Path(path).resolve()
-        for path in image_paths
-    ]
+    if media is None:
+        media = [
+            {"type": "image", "path": str(path)}
+            for path in image_paths or []
+        ]
+    media = list(media)
 
-    if not images:
+    if not media:
         raise RuntimeError(
             "Informe pelo menos uma imagem."
         )
 
-    for image in images:
-        if not image.exists():
-            raise FileNotFoundError(
-                f"Imagem não encontrada:\n{image}"
-            )
+    # Read everything before touching the destination, so a missing file
+    # never leaves a half-written .scr behind.
+    payloads = [media_payload(item) for item in media]
 
     destination.parent.mkdir(
         parents=True,
@@ -536,7 +751,7 @@ def build_native_screensaver(
     # --------------------------------------------------------
 
     config_data = build_config(
-        image_count=len(images),
+        image_count=len(media),
 
         display_seconds=display_seconds,
         transition_seconds=transition_seconds,
@@ -584,14 +799,49 @@ def build_native_screensaver(
             RESOURCE_CONFIG,
             config_data,
         ),
-
-        (
-            RESOURCE_TEXT_CONFIG,
-            text_config_data,
-        ),
     ]
 
+    if general is not None:
+        resources += [
+            (RESOURCE_BEHAVIOR, build_behavior(general)),
+            (RESOURCE_INFO, build_info(general)),
+            (RT_VERSION, 1, build_version_info(general, version)),
+        ]
+        if general["name"]:
+            resources.append((
+                RT_STRING,
+                IDS_DESCRIPTION // 16 + 1,
+                build_string_table({IDS_DESCRIPTION % 16: general["name"]}),
+            ))
+
+    if any(item["type"] != "image" for item in media):
+        resources.append(
+            (
+                RESOURCE_MEDIA_INFO,
+                build_media_info(media),
+            )
+        )
+
+    if text_layers is not None:
+        # Independent texts (OpenSCR >= 2.1). The legacy single-text
+        # resources are not written, so the runtime never mixes both.
+        resources.append(
+            (
+                RESOURCE_TEXT_LAYERS,
+                build_text_layers(text_layers),
+            )
+        )
+    else:
+        resources.append(
+            (
+                RESOURCE_TEXT_CONFIG,
+                text_config_data,
+            )
+        )
+
     if (
+        text_layers is None
+        and
         text_enabled
         and
         text
@@ -616,11 +866,9 @@ def build_native_screensaver(
 
     total_image_bytes = 0
 
-    for index, image in enumerate(
-        images
+    for index, data in enumerate(
+        payloads
     ):
-        data = image.read_bytes()
-
         total_image_bytes += len(
             data
         )
@@ -671,7 +919,7 @@ def build_native_screensaver(
     )
 
     print(
-        f"Imagens: {len(images)}"
+        f"Itens: {len(media)}"
     )
 
     print(
